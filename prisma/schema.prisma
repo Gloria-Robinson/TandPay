@@ -1,0 +1,151 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum TransactionKind {
+  DEPOSIT
+  SEND
+}
+
+enum TransactionStatus {
+  PENDING_CONFIRM
+  QUOTED
+  COLLECTION_PENDING
+  PAID
+  CONVERTED
+  COMPLETED
+  CONFIRMED
+  USDC_DEBITED
+  PAYOUT_PENDING
+  PAID_OUT
+  FAILED
+  EXPIRED
+  FAILED_REFUNDED
+}
+
+model User {
+  id                String         @id @default(cuid())
+  accountNumber     String?        @unique
+  displayName       String
+  phoneE164         String?        @unique
+  phoneHash         String         @unique
+  phoneVerifiedAt   DateTime?
+  whatsappPhoneE164 String?
+  whatsappPhoneHash String?        @unique
+  whatsappVerifiedAt DateTime?
+  passwordHash       String?
+  createdAt         DateTime       @default(now())
+  wallet            Wallet?
+  transactions      Transaction[]
+  ledgerEntries     LedgerEntry[]
+  pendingActions PendingAction[]
+  sessions          AccountSession[]
+}
+
+model AccountSession {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model AdminSession {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+model Wallet {
+  id                String   @id @default(cuid())
+  userId            String   @unique
+  usdMicroBalance   BigInt   @default(0)
+  encryptedSecret   String?
+  stellarPublicKey  String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  user              User     @relation(fields: [userId], references: [id])
+}
+
+model Transaction {
+  id             String            @id @default(cuid())
+  userId         String
+  kind           TransactionKind
+  status         TransactionStatus
+  tzsAmount      BigInt
+  usdMicro       BigInt            @default(0)
+  rateTzsPerUsd  BigInt
+  spreadBps      Int
+  feeTzs         BigInt            @default(0)
+  payloFeeTzs    BigInt            @default(0)
+  providerFeeTzs BigInt            @default(0)
+  snippeRef      String?           @unique
+  providerStatus String?
+  idempotencyKey String            @unique
+  chainTxHash    String?           @unique
+  stellarTxXdr   String?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  user           User              @relation(fields: [userId], references: [id])
+  ledgerEntries  LedgerEntry[]
+}
+
+model LedgerEntry {
+  id            String      @id @default(cuid())
+  userId        String
+  transactionId String
+  currency      String
+  amount        BigInt
+  createdAt     DateTime    @default(now())
+  user          User        @relation(fields: [userId], references: [id])
+  transaction   Transaction @relation(fields: [transactionId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([transactionId])
+  @@unique([transactionId, currency])
+}
+
+model PendingAction {
+  id          String   @id @default(cuid())
+  userId      String
+  intentJson  String
+  expiresAt   DateTime
+  confirmedAt DateTime?
+  consumedAt  DateTime?
+  createdAt   DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id])
+
+  @@index([userId, expiresAt])
+}
+
+model WebhookEvent {
+  id            String   @id @default(cuid())
+  provider      String
+  providerEventId String
+  receivedAt    DateTime @default(now())
+  processedAt   DateTime?
+  payloadJson   String?
+
+  @@unique([provider, providerEventId])
+}
+
+model RiskFlag {
+  id            String   @id @default(cuid())
+  transactionId String
+  code          String
+  explanation   String
+  createdAt     DateTime @default(now())
+
+  @@index([transactionId])
+}

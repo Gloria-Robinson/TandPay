@@ -1,0 +1,1085 @@
+import Fastify from "fastify";
+import { createHash, randomBytes } from "node:crypto";
+import { env } from "./config/env.js";
+import { readDashboardData } from "./modules/dashboard/dashboard-data.js";
+import { normalizeTanzaniaPhone, signup } from "./modules/dashboard/signup.js";
+import { prisma } from "./modules/dashboard/prisma.js";
+import { WhatsAppClient } from "./modules/whatsapp/client.js";
+import { verifyMetaChallenge, verifyMetaWebhookSignature } from "./modules/whatsapp/signature.js";
+import { processSnippeWebhook } from "./modules/snippe/process-webhook.js";
+import { SnippeClient } from "./modules/snippe/client.js";
+import { parseWhatsAppDepositCommand, formatTzs } from "./modules/whatsapp/payment-command.js";
+import { randomUUID } from "node:crypto";
+import { getTestnetTreasuryPublicKey, getTestnetUsdcBalance, usdcDecimalToMicro } from "./modules/stellar/usdc.js";
+import { creditInternalDeposit } from "./modules/ledger/internal-deposit.js";
+import { quoteTzsToUsd } from "./modules/rates/rates.js";
+import { hashPassword, verifyPassword } from "./modules/auth/password.js";
+import { z } from "zod";
+
+export const app = Fastify({ logger: { level: env.LOG_LEVEL, redact: ["req.headers.authorization", "req.headers.cookie"] } });
+
+declare module "fastify" {
+  interface FastifyRequest { rawBody: string | null }
+}
+
+app.decorateRequest("rawBody", null);
+app.addContentTypeParser("application/json", { parseAs: "string" }, (request, body, done) => {
+  const raw = typeof body === "string" ? body : body.toString("utf8");
+  request.rawBody = raw;
+  try { done(null, JSON.parse(raw)); }
+  catch (error) { done(error instanceof Error ? error : new Error("Invalid JSON body")); }
+});
+
+app.get("/health", async () => ({ status: "ok", service: "paylo" }));
+
+const SESSION_DAYS = 30;
+const loginFailures = new Map<string, { count: number; resetAt: number }>();
+type SessionUser = { id: string; accountNumber: string | null; displayName: string; passwordHash: string | null };
+type SessionRecord = { id: string; userId: string; expiresAt: Date; user: SessionUser };
+const sessionStore = (prisma as unknown as { accountSession: {
+  findUnique(args: { where: { tokenHash: string }; include: { user: true } }): Promise<SessionRecord | null>;
+  delete(args: { where: { id: string } }): Promise<unknown>;
+  create(args: { data: { userId: string; tokenHash: string; expiresAt: Date } }): Promise<unknown>;
+} }).accountSession;
+const adminSessionStore = (prisma as unknown as { adminSession: {
+  findUnique(args: { where: { tokenHash: string } }): Promise<{ id: string; expiresAt: Date } | null>;
+  delete(args: { where: { id: string } }): Promise<unknown>;
+  create(args: { data: { tokenHash: string; expiresAt: Date } }): Promise<unknown>;
+} }).adminSession;
+async function getAccountSession(request: { headers: { cookie?: string } }) {
+  const token = request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("paylo_session="))?.slice("paylo_session=".length);
+  if (!token || !/^[A-Za-z0-9_-]{40,60}$/.test(token)) return null;
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const session = await sessionStore.findUnique({ where: { tokenHash }, include: { user: true } });
+  if (!session) return null;
+  if (session.expiresAt <= new Date()) {
+    await sessionStore.delete({ where: { id: session.id } });
+    return null;
+  }
+  return session;
+}
+
+async function startAccountSession(userId: string, reply: { header(name: string, value: string): unknown }) {
+  const token = randomBytes(32).toString("base64url");
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  await sessionStore.create({ data: { userId, tokenHash, expiresAt: new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000) } });
+  const secure = env.NODE_ENV === "production" ? "; Secure" : "";
+  reply.header("set-cookie", `paylo_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_DAYS * 24 * 60 * 60}${secure}`);
+}
+
+function clearAccountSession(reply: { header(name: string, value: string): unknown }) {
+  const secure = env.NODE_ENV === "production" ? "; Secure" : "";
+  reply.header("set-cookie", `paylo_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`);
+}
+
+async function getAdminSession(request: { headers: { cookie?: string } }) {
+  const token = request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("paylo_admin="))?.slice("paylo_admin=".length);
+  if (!token || !/^[A-Za-z0-9_-]{40,60}$/.test(token)) return null;
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const session = await adminSessionStore.findUnique({ where: { tokenHash } });
+  if (!session) return null;
+  if (session.expiresAt <= new Date()) {
+    await adminSessionStore.delete({ where: { id: session.id } });
+    return null;
+  }
+  return session;
+}
+
+async function startAdminSession(reply: { header(name: string, value: string): unknown }) {
+  const token = randomBytes(32).toString("base64url");
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  await adminSessionStore.create({ data: { tokenHash, expiresAt: new Date(Date.now() + 8 * 60 * 60 * 1000) } });
+  const secure = env.NODE_ENV === "production" ? "; Secure" : "";
+  reply.header("set-cookie", `paylo_admin=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800${secure}`);
+}
+
+function sameOrigin(request: { headers: { origin?: string; host?: string } }): boolean {
+  if (!request.headers.origin) return true;
+  try { return new URL(request.headers.origin).host === request.headers.host; }
+  catch { return false; }
+}
+
+type TreasuryBackingStatus = {
+  publicKey: string | null;
+  usdcBalance: string | null;
+  availableUsdcMicro: string | null;
+  coverageStatus: "BACKED" | "SHORTFALL" | "UNAVAILABLE";
+  error: string | null;
+};
+let stellarBalanceCache: { publicKey: string; usdcBalance: string; expiresAt: number } | null = null;
+
+async function readTreasuryBackingStatus(liabilitiesMicro: bigint): Promise<TreasuryBackingStatus> {
+  const secret = env.STELLAR_TREASURY_SECRET;
+  if (!secret) return {
+    publicKey: null, usdcBalance: null, availableUsdcMicro: null,
+    coverageStatus: "UNAVAILABLE", error: "Treasury secret is not configured.",
+  };
+
+  let publicKey: string | null = null;
+  try {
+    publicKey = getTestnetTreasuryPublicKey(secret);
+    const now = Date.now();
+    if (!stellarBalanceCache || stellarBalanceCache.publicKey !== publicKey || stellarBalanceCache.expiresAt <= now) {
+      stellarBalanceCache = { publicKey, usdcBalance: await getTestnetUsdcBalance(publicKey), expiresAt: now + 30_000 };
+    }
+    const availableUsdcMicro = usdcDecimalToMicro(stellarBalanceCache.usdcBalance) - liabilitiesMicro;
+    return {
+      publicKey, usdcBalance: stellarBalanceCache.usdcBalance,
+      availableUsdcMicro: availableUsdcMicro.toString(),
+      coverageStatus: availableUsdcMicro >= 0n ? "BACKED" : "SHORTFALL", error: null,
+    };
+  } catch (error) {
+    app.log.warn({ err: error }, "Could not read treasury testnet balance");
+    return {
+      publicKey, usdcBalance: null, availableUsdcMicro: null,
+      coverageStatus: "UNAVAILABLE", error: "Treasury account is unavailable on Stellar testnet.",
+    };
+  }
+}
+
+app.post("/webhooks/snippe", async (request, reply) => {
+  if (env.SNIPPE_TEST_MODE !== "true" || !env.SNIPPE_WEBHOOK_SECRET) {
+    return reply.code(503).send({ error: "Snippe test webhook is not configured." });
+  }
+  const timestampHeader = request.headers["x-webhook-timestamp"];
+  const signatureHeader = request.headers["x-webhook-signature"];
+  try {
+    if (typeof request.rawBody !== "string") throw new Error("Missing raw request body");
+    const result = await processSnippeWebhook(prisma, {
+      rawBody: request.rawBody,
+      timestamp: Array.isArray(timestampHeader) ? timestampHeader[0] : timestampHeader,
+      signature: Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader,
+      secret: env.SNIPPE_WEBHOOK_SECRET,
+      demoFeeTzs: env.DEMO_FEE_TZS,
+      settleDeposit: (id) => creditInternalDeposit(prisma, id),
+    });
+    if (!result.duplicate) app.log.info({ eventType: result.event.type }, "Processed Snippe webhook");
+    if (!result.duplicate && result.outcome === "settled" && result.event.type === "payment.completed" &&
+        env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_GRAPH_API_VERSION) {
+      try {
+        const settled = await prisma.transaction.findUnique({
+          where: { snippeRef: result.event.data.reference },
+          include: { user: { select: { whatsappPhoneE164: true, whatsappVerifiedAt: true } } },
+        });
+        if (settled?.status === "COMPLETED" && settled.user.whatsappPhoneE164 && settled.user.whatsappVerifiedAt) {
+          const dollars = settled.usdMicro / 1_000_000n;
+          const cents = (settled.usdMicro % 1_000_000n) / 10_000n;
+          const messaging = new WhatsAppClient({ accessToken: env.WHATSAPP_ACCESS_TOKEN, phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID, graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION });
+          const amount = `${dollars}.${cents.toString().padStart(2, "0")}`;
+          if (env.WHATSAPP_DEPOSIT_TEMPLATE_NAME && env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE) {
+            await messaging.sendTemplate(settled.user.whatsappPhoneE164, env.WHATSAPP_DEPOSIT_TEMPLATE_NAME, env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE, [amount]);
+          } else {
+            await messaging.sendText(settled.user.whatsappPhoneE164, `Deposit complete: $${amount} USD has been credited to your Paylo balance.`);
+          }
+        }
+      } catch (error) {
+        app.log.warn({ err: error }, "Could not send deposit completion message");
+      }
+    }
+    return reply.code(200).send({ received: true, duplicate: result.duplicate, outcome: result.outcome });
+  } catch (error) {
+    const invalid = error instanceof Error && (error.name === "ZodError" || /webhook (authentication|timestamp|signature)|signature/i.test(error.message));
+    app.log[invalid ? "warn" : "error"]({ err: error }, invalid ? "Rejected Snippe webhook" : "Snippe webhook processing failed; retry is safe");
+    return reply.code(invalid ? 401 : 503).send({ error: invalid ? "Invalid Snippe webhook." : "Webhook processing failed; please retry." });
+  }
+});
+
+app.get("/api/me", async (request, reply) => {
+  const session = await getAccountSession(request);
+  if (!session) return reply.code(401).send({ error: "Sign in to continue." });
+  return { account: { id: session.user.id, accountNumber: session.user.accountNumber, displayName: session.user.displayName } };
+});
+
+app.get("/api/dashboard", async (request, reply) => {
+  const session = await getAccountSession(request);
+  if (!session) return reply.code(401).send({ error: "Sign in to continue." });
+  try {
+    const data = await readDashboardData(prisma, session.userId);
+    if (!data) return reply.code(404).send({ error: "Your Paylo account was not found." });
+    const walletTotals = await prisma.wallet.aggregate({ _sum: { usdMicroBalance: true } });
+    const customerLiabilities = walletTotals._sum.usdMicroBalance ?? 0n;
+    const treasuryBacking = await readTreasuryBackingStatus(customerLiabilities);
+    return {
+      ...data,
+      treasuryBacking: {
+        status: treasuryBacking.coverageStatus,
+        usdcBalance: treasuryBacking.usdcBalance,
+        availableUsdcMicro: treasuryBacking.availableUsdcMicro,
+        error: treasuryBacking.error,
+      },
+    };
+  } catch (error) {
+    app.log.error({ err: error }, "Account dashboard query failed");
+    return reply.code(503).send({ error: "Account data is temporarily unavailable." });
+  }
+});
+
+const depositQuoteSchema = z.object({ amountTzs: z.coerce.number().int().min(500).max(2_000_000) });
+const depositConfirmSchema = z.object({ quoteId: z.string().min(1).max(64) });
+
+app.post("/api/deposits/quote", async (request, reply) => {
+  if (!sameOrigin(request)) return reply.code(403).send({ error: "Request origin is not allowed." });
+  const session = await getAccountSession(request);
+  if (!session) return reply.code(401).send({ error: "Sign in to continue." });
+  const parsed = depositQuoteSchema.safeParse(request.body);
+  if (!parsed.success) return reply.code(400).send({ error: "Enter a deposit amount from TZS 500 to TZS 2,000,000." });
+
+  try {
+    const amountTzs = parsed.data.amountTzs;
+    const feeTzs = env.DEMO_FEE_TZS;
+    if (feeTzs >= amountTzs) return reply.code(400).send({ error: "The configured fee must be lower than the deposit amount." });
+    const quote = quoteTzsToUsd({
+      tzsAmount: BigInt(amountTzs), marketRateTzsPerUsd: BigInt(env.DEMO_RATE_TZS_PER_USD),
+      spreadBps: env.DEMO_SPREAD_BPS, feeTzs: BigInt(feeTzs),
+    });
+    const expiresAt = new Date(Date.now() + 5 * 60_000);
+    const pending = await prisma.pendingAction.create({ data: {
+      userId: session.userId,
+      intentJson: JSON.stringify({ type: "DEPOSIT", amountTzs, rateTzsPerUsd: env.DEMO_RATE_TZS_PER_USD, spreadBps: env.DEMO_SPREAD_BPS, feeTzs, usdMicro: quote.usdMicro.toString() }),
+      expiresAt,
+    } });
+    return {
+      quoteId: pending.id, amountTzs: amountTzs.toString(), feeTzs: feeTzs.toString(),
+      rateTzsPerUsd: env.DEMO_RATE_TZS_PER_USD.toString(), spreadBps: env.DEMO_SPREAD_BPS,
+      usdMicro: quote.usdMicro.toString(), expiresAt: expiresAt.toISOString(),
+      canConfirm: env.SNIPPE_TEST_MODE === "true" && Boolean(env.SNIPPE_API_KEY && env.SNIPPE_WEBHOOK_URL && env.SNIPPE_WEBHOOK_SECRET),
+    };
+  } catch (error) {
+    app.log.error({ err: error }, "Could not create deposit quote");
+    return reply.code(503).send({ error: "Could not prepare a deposit quote right now." });
+  }
+});
+
+app.post("/api/deposits/confirm", async (request, reply) => {
+  if (!sameOrigin(request)) return reply.code(403).send({ error: "Request origin is not allowed." });
+  const session = await getAccountSession(request);
+  if (!session) return reply.code(401).send({ error: "Sign in to continue." });
+  const parsed = depositConfirmSchema.safeParse(request.body);
+  if (!parsed.success) return reply.code(400).send({ error: "Request a fresh deposit quote and try again." });
+  if (env.SNIPPE_TEST_MODE !== "true" || !env.SNIPPE_API_KEY || !env.SNIPPE_WEBHOOK_URL || !env.SNIPPE_WEBHOOK_SECRET) {
+    return reply.code(503).send({ error: "Deposits are not enabled yet. Paylo's Snippe test credentials and verified webhook setup are incomplete." });
+  }
+
+  const pending = await prisma.pendingAction.findUnique({ where: { id: parsed.data.quoteId } });
+  const now = new Date();
+  if (!pending || pending.userId !== session.userId || pending.confirmedAt || pending.consumedAt || pending.expiresAt <= now) {
+    return reply.code(409).send({ error: "This quote has expired or was already used. Request a new quote." });
+  }
+  let intent: { type?: string; amountTzs?: number; rateTzsPerUsd?: number; spreadBps?: number; feeTzs?: number; usdMicro?: string };
+  try { intent = JSON.parse(pending.intentJson) as typeof intent; }
+  catch { return reply.code(409).send({ error: "This quote is invalid. Request a new quote." }); }
+  if (intent.type !== "DEPOSIT" || !Number.isSafeInteger(intent.amountTzs) || !intent.rateTzsPerUsd || !intent.usdMicro || !/^\d+$/.test(intent.usdMicro)) {
+    return reply.code(409).send({ error: "This quote is invalid. Request a new quote." });
+  }
+
+  const claim = await prisma.pendingAction.updateMany({
+    where: { id: pending.id, userId: session.userId, confirmedAt: null, consumedAt: null, expiresAt: { gt: now } },
+    data: { confirmedAt: now, consumedAt: now },
+  });
+  if (claim.count !== 1) return reply.code(409).send({ error: "This quote has expired or was already used. Request a new quote." });
+
+  const transactionId = randomUUID().replace(/-/g, "").slice(0, 24);
+  const idempotencyKey = `dep-${transactionId}`;
+  const transaction = await prisma.transaction.create({ data: {
+    userId: session.userId, kind: "DEPOSIT", status: "COLLECTION_PENDING", tzsAmount: BigInt(intent.amountTzs!),
+    rateTzsPerUsd: BigInt(intent.rateTzsPerUsd), spreadBps: intent.spreadBps ?? env.DEMO_SPREAD_BPS,
+    feeTzs: BigInt(intent.feeTzs ?? env.DEMO_FEE_TZS), payloFeeTzs: BigInt(intent.feeTzs ?? env.DEMO_FEE_TZS),
+    usdMicro: BigInt(intent.usdMicro), idempotencyKey,
+  } });
+  try {
+    const user = await prisma.user.findUnique({ where: { id: session.userId }, select: { id: true, displayName: true, phoneE164: true } });
+    if (!user?.phoneE164) throw new Error("Your account needs a mobile number before it can request a collection.");
+    const names = user.displayName.trim().split(/\s+/);
+    const snippe = new SnippeClient({ apiKey: env.SNIPPE_API_KEY, testMode: true, baseUrl: env.SNIPPE_BASE_URL });
+    const collection = await snippe.createCollection({
+      amountTzs: intent.amountTzs!, phoneNumber: user.phoneE164, firstName: names[0]!, lastName: names.slice(1).join(" ") || names[0]!,
+      email: `paylo-${user.id}@example.test`, idempotencyKey, webhookUrl: env.SNIPPE_WEBHOOK_URL,
+      metadata: { payloTransactionId: transaction.id },
+    });
+    await prisma.transaction.update({ where: { id: transaction.id }, data: { snippeRef: collection.reference, providerStatus: collection.status } });
+    return reply.code(201).send({
+      transactionId: transaction.id, reference: collection.reference, status: "COLLECTION_PENDING",
+      message: "Payment request started. Follow the mobile-money prompt sent to your registered number.",
+    });
+  } catch (error) {
+    await prisma.transaction.update({ where: { id: transaction.id }, data: { status: "FAILED", providerStatus: "collection_request_failed" } });
+    app.log.error({ err: error, transactionId: transaction.id }, "Snippe collection request failed from dashboard");
+    return reply.code(502).send({ error: error instanceof Error && error.message.startsWith("Your account") ? error.message : "Paylo could not start the mobile-money request. No balance was credited." });
+  }
+});
+
+app.post("/api/signup", async (request, reply) => {
+  if (!sameOrigin(request)) return reply.code(403).send({ error: "Request origin is not allowed." });
+  try {
+    const body = request.body && typeof request.body === "object" ? request.body as Record<string, unknown> : {};
+    if (typeof body.password !== "string" || body.password.length < 10 || body.password.length > 128) {
+      return reply.code(400).send({ error: "Choose a password between 10 and 128 characters." });
+    }
+    const passwordHash = await hashPassword(body.password);
+    const account = await signup(prisma, { ...body, passwordHash });
+    await startAccountSession(account.id, reply);
+    return reply.code(201).send(account);
+  } catch (error) {
+    if (error instanceof Error && error.name === "ZodError") {
+      return reply.code(400).send({ error: "Check your name, Tanzania phone numbers, and password (10–128 characters)." });
+    }
+    if (error instanceof Error && error.message.startsWith("Enter a valid Tanzania")) {
+      return reply.code(400).send({ error: error.message });
+    }
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "P2002") {
+      return reply.code(409).send({ error: "An account already uses one of those phone numbers." });
+    }
+    app.log.error({ err: error }, "Account signup failed");
+    return reply.code(503).send({ error: "Could not create your Paylo account. Check the server terminal for details; the database schema may need updating." });
+  }
+});
+
+app.post<{ Body: { phone?: string; password?: string } }>("/api/login", async (request, reply) => {
+  if (!sameOrigin(request)) return reply.code(403).send({ error: "Request origin is not allowed." });
+  const attemptKey = request.ip;
+  const attempt = loginFailures.get(attemptKey);
+  if (attempt && attempt.resetAt > Date.now() && attempt.count >= 10) {
+    return reply.code(429).send({ error: "Too many sign-in attempts. Wait 15 minutes and try again." });
+  }
+  try {
+    const phone = normalizeTanzaniaPhone(request.body?.phone ?? "");
+    const password = request.body?.password ?? "";
+    if (typeof password !== "string" || password.length < 1 || password.length > 128) return reply.code(401).send({ error: "Phone number or password is incorrect." });
+    const phoneHash = createHash("sha256").update(phone).digest("hex");
+    const user = await prisma.user.findUnique({ where: { phoneHash } }) as (Awaited<ReturnType<typeof prisma.user.findUnique>> & { passwordHash: string | null }) | null;
+    if (!user || !await verifyPassword(password, user.passwordHash)) {
+      const current = loginFailures.get(attemptKey);
+      if (!current || current.resetAt <= Date.now()) loginFailures.set(attemptKey, { count: 1, resetAt: Date.now() + 15 * 60_000 });
+      else current.count += 1;
+      return reply.code(401).send({ error: "Phone number or password is incorrect." });
+    }
+    loginFailures.delete(attemptKey);
+    await startAccountSession(user.id, reply);
+    return { account: { id: user.id, accountNumber: user.accountNumber, displayName: user.displayName } };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Enter a valid Tanzania")) return reply.code(400).send({ error: error.message });
+    app.log.error({ err: error }, "Account sign-in failed");
+    return reply.code(503).send({ error: "Could not sign in right now." });
+  }
+});
+
+app.post("/api/logout", async (request, reply) => {
+  if (!sameOrigin(request)) return reply.code(403).send({ error: "Request origin is not allowed." });
+  const session = await getAccountSession(request);
+  if (session) await sessionStore.delete({ where: { id: session.id } });
+  clearAccountSession(reply);
+  return { signedOut: true };
+});
+
+const adminLoginFailures = new Map<string, { count: number; resetAt: number }>();
+app.post<{ Body: { username?: string; password?: string } }>("/api/admin/login", async (request, reply) => {
+  if (!sameOrigin(request)) return reply.code(403).send({ error: "Request origin is not allowed." });
+  if (!env.ADMIN_USERNAME || !env.ADMIN_PASSWORD_HASH) return reply.code(503).send({ error: "Admin access has not been configured." });
+  const attempt = adminLoginFailures.get(request.ip);
+  if (attempt && attempt.resetAt > Date.now() && attempt.count >= 8) return reply.code(429).send({ error: "Too many admin sign-in attempts. Try again later." });
+  const usernameMatches = typeof request.body?.username === "string" && request.body.username === env.ADMIN_USERNAME;
+  const passwordMatches = await verifyPassword(request.body?.password ?? "", env.ADMIN_PASSWORD_HASH);
+  if (!usernameMatches || !passwordMatches) {
+    const current = adminLoginFailures.get(request.ip);
+    if (!current || current.resetAt <= Date.now()) adminLoginFailures.set(request.ip, { count: 1, resetAt: Date.now() + 15 * 60_000 });
+    else current.count += 1;
+    return reply.code(401).send({ error: "Admin username or password is incorrect." });
+  }
+  adminLoginFailures.delete(request.ip);
+  await startAdminSession(reply);
+  return { signedIn: true };
+});
+
+app.post("/api/admin/logout", async (request, reply) => {
+  if (!sameOrigin(request)) return reply.code(403).send({ error: "Request origin is not allowed." });
+  const session = await getAdminSession(request);
+  if (session) await adminSessionStore.delete({ where: { id: session.id } });
+  const secure = env.NODE_ENV === "production" ? "; Secure" : "";
+  reply.header("set-cookie", `paylo_admin=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`);
+  return { signedOut: true };
+});
+
+app.get("/api/admin/overview", async (request, reply) => {
+  if (!await getAdminSession(request)) return reply.code(401).send({ error: "Admin sign-in required." });
+  try {
+    const [userCount, transactionCount, pendingCount, failedCount, completedDeposits, completedRevenueTransactions, recentTransactions, reconciliationTransactions, recentUsers, webhookCount, pendingWebhookCount, recentWebhooks, riskFlags, walletTotals] = await Promise.all([
+      prisma.user.count(),
+      prisma.transaction.count(),
+      prisma.transaction.count({ where: { status: { in: ["COLLECTION_PENDING", "PAID", "CONVERTED", "USDC_DEBITED", "PAYOUT_PENDING"] } } }),
+      prisma.transaction.count({ where: { status: { in: ["FAILED", "FAILED_REFUNDED", "EXPIRED"] } } }),
+      prisma.transaction.aggregate({ where: { kind: "DEPOSIT", status: "COMPLETED" }, _sum: { tzsAmount: true, usdMicro: true } }),
+      prisma.transaction.findMany({ where: { kind: "DEPOSIT", status: "COMPLETED" }, select: {
+        tzsAmount: true, usdMicro: true, rateTzsPerUsd: true, spreadBps: true, payloFeeTzs: true, providerFeeTzs: true,
+      } }),
+      prisma.transaction.findMany({ take: 15, orderBy: { createdAt: "desc" }, include: { user: { select: { displayName: true, accountNumber: true, phoneE164: true } } } }),
+      prisma.transaction.findMany({ where: { kind: "DEPOSIT" }, take: 100, orderBy: { createdAt: "desc" }, include: {
+        user: { select: { displayName: true, accountNumber: true } },
+        ledgerEntries: { where: { currency: "USD_MICRO" }, select: { amount: true } },
+      } }),
+      prisma.user.findMany({ take: 15, orderBy: { createdAt: "desc" }, select: { accountNumber: true, displayName: true, phoneE164: true, phoneVerifiedAt: true, whatsappVerifiedAt: true, createdAt: true } }),
+      prisma.webhookEvent.count(),
+      prisma.webhookEvent.count({ where: { processedAt: null } }),
+      prisma.webhookEvent.findMany({ take: 15, orderBy: { receivedAt: "desc" }, select: { provider: true, providerEventId: true, receivedAt: true, processedAt: true } }),
+      prisma.riskFlag.findMany({ take: 15, orderBy: { createdAt: "desc" }, select: { transactionId: true, code: true, explanation: true, createdAt: true } }),
+      prisma.wallet.aggregate({ _sum: { usdMicroBalance: true } }),
+    ]);
+    const liabilitiesMicro = walletTotals._sum.usdMicroBalance ?? 0n;
+    const revenue = completedRevenueTransactions.reduce((totals, transaction) => {
+      const afterPayloFee = transaction.tzsAmount - transaction.providerFeeTzs - transaction.payloFeeTzs;
+      const creditedAtMarketRateTzs = transaction.usdMicro * transaction.rateTzsPerUsd / 1_000_000n;
+      const spreadRevenueTzs = transaction.spreadBps > 0 ? (afterPayloFee - creditedAtMarketRateTzs > 0n ? afterPayloFee - creditedAtMarketRateTzs : 0n) : 0n;
+      totals.payloFeesTzs += transaction.payloFeeTzs;
+      totals.providerFeesTzs += transaction.providerFeeTzs;
+      totals.spreadRevenueTzs += spreadRevenueTzs;
+      return totals;
+    }, { payloFeesTzs: 0n, providerFeesTzs: 0n, spreadRevenueTzs: 0n });
+    const grossRevenueTzs = revenue.payloFeesTzs + revenue.spreadRevenueTzs;
+    const treasury = await readTreasuryBackingStatus(liabilitiesMicro);
+    return {
+      metrics: {
+        userCount, transactionCount, pendingCount, failedCount, webhookCount, pendingWebhookCount,
+        completedTzs: (completedDeposits._sum.tzsAmount ?? 0n).toString(),
+        completedUsdMicro: (completedDeposits._sum.usdMicro ?? 0n).toString(),
+        payloFeesTzs: revenue.payloFeesTzs.toString(),
+        spreadRevenueTzs: revenue.spreadRevenueTzs.toString(),
+        grossRevenueTzs: grossRevenueTzs.toString(),
+        providerFeesTzs: revenue.providerFeesTzs.toString(),
+        pricing: { marketRateTzsPerUsd: env.DEMO_RATE_TZS_PER_USD, spreadBps: env.DEMO_SPREAD_BPS, fixedFeeTzs: env.DEMO_FEE_TZS },
+        customerLiabilitiesMicro: liabilitiesMicro.toString(),
+      },
+      treasury,
+      transactions: recentTransactions.map((tx) => ({
+        id: tx.id, accountNumber: tx.user.accountNumber, customer: tx.user.displayName, phone: tx.user.phoneE164,
+        kind: tx.kind, status: tx.status, tzsAmount: tx.tzsAmount.toString(), usdMicro: tx.usdMicro.toString(),
+        feeTzs: tx.feeTzs.toString(), createdAt: tx.createdAt.toISOString(), snippeRef: tx.snippeRef,
+      })),
+      reconciliation: reconciliationTransactions.map((tx) => {
+        let expectedUsdMicro: bigint | null = null;
+        let effectiveRateTzsPerUsd: bigint | null = null;
+        try {
+          const quote = quoteTzsToUsd({ tzsAmount: tx.tzsAmount, marketRateTzsPerUsd: tx.rateTzsPerUsd, spreadBps: tx.spreadBps, feeTzs: tx.feeTzs });
+          expectedUsdMicro = quote.usdMicro;
+          effectiveRateTzsPerUsd = quote.effectiveRateTzsPerUsd;
+        } catch { /* Invalid stored quote data is reported as a reconciliation mismatch below. */ }
+        const ledgerAmount = tx.ledgerEntries.length === 1 ? tx.ledgerEntries[0]!.amount : null;
+        const ledgerMatches = ledgerAmount !== null && ledgerAmount === tx.usdMicro;
+        const quoteMatches = expectedUsdMicro !== null && expectedUsdMicro === tx.usdMicro;
+        const providerMatches = tx.providerStatus?.toLowerCase() === "completed";
+        const terminalFailure = ["FAILED", "FAILED_REFUNDED", "EXPIRED"].includes(tx.status);
+        const reconciliationStatus = tx.status === "COMPLETED"
+          ? providerMatches && quoteMatches && ledgerMatches ? "RECONCILED" : "MISMATCH"
+          : terminalFailure ? "NOT_SETTLED" : "PENDING";
+        const issues = [
+          ...(tx.status === "COMPLETED" && !providerMatches ? ["Snippe completion status is missing or unexpected"] : []),
+          ...(tx.status === "COMPLETED" && !quoteMatches ? ["Credited USD does not match the saved rate and fee"] : []),
+          ...(tx.status === "COMPLETED" && !ledgerMatches ? ["USD ledger entry is missing or differs from the transaction"] : []),
+        ];
+        return {
+          id: tx.id, customer: tx.user.displayName, accountNumber: tx.user.accountNumber,
+          status: tx.status, reconciliationStatus, issues,
+          tzsAmount: tx.tzsAmount.toString(), feeTzs: tx.feeTzs.toString(),
+          marketRateTzsPerUsd: tx.rateTzsPerUsd.toString(), spreadBps: tx.spreadBps,
+          effectiveRateTzsPerUsd: effectiveRateTzsPerUsd?.toString() ?? null,
+          expectedUsdMicro: expectedUsdMicro?.toString() ?? null, creditedUsdMicro: tx.usdMicro.toString(),
+          ledgerUsdMicro: ledgerAmount?.toString() ?? null, providerStatus: tx.providerStatus,
+          snippeRef: tx.snippeRef, createdAt: tx.createdAt.toISOString(),
+        };
+      }),
+      users: recentUsers.map((user) => ({
+        accountNumber: user.accountNumber, displayName: user.displayName, phone: user.phoneE164,
+        phoneVerified: Boolean(user.phoneVerifiedAt), whatsappVerified: Boolean(user.whatsappVerifiedAt),
+        createdAt: user.createdAt.toISOString(),
+      })),
+      webhooks: recentWebhooks.map((event) => ({ ...event, receivedAt: event.receivedAt.toISOString(), processedAt: event.processedAt?.toISOString() ?? null })),
+      riskFlags: riskFlags.map((flag) => ({ ...flag, createdAt: flag.createdAt.toISOString() })),
+    };
+  } catch (error) {
+    app.log.error({ err: error }, "Admin overview query failed");
+    return reply.code(503).send({ error: "Admin data is temporarily unavailable." });
+  }
+});
+
+app.get<{ Querystring: { "hub.mode"?: string; "hub.verify_token"?: string; "hub.challenge"?: string } }>("/webhooks/whatsapp", async (request, reply) => {
+  if (!env.WHATSAPP_VERIFY_TOKEN) return reply.code(503).send("WhatsApp webhook is not configured");
+  const challenge = verifyMetaChallenge({
+    mode: request.query["hub.mode"],
+    verifyToken: request.query["hub.verify_token"],
+    expectedToken: env.WHATSAPP_VERIFY_TOKEN,
+    challenge: request.query["hub.challenge"],
+  });
+  if (!challenge) return reply.code(403).send("Forbidden");
+  return reply.type("text/plain").send(challenge);
+});
+
+app.post("/webhooks/whatsapp", async (request, reply) => {
+  if (!env.WHATSAPP_APP_SECRET) {
+    return reply.code(503).send({ error: "WhatsApp webhook is not configured." });
+  }
+  const signatureHeader = request.headers["x-hub-signature-256"];
+  const signature = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
+  if (typeof request.rawBody !== "string" || !verifyMetaWebhookSignature(request.rawBody, signature, env.WHATSAPP_APP_SECRET)) {
+    return reply.code(401).send({ error: "Invalid webhook signature." });
+  }
+  const payload = request.body as {
+    entry?: Array<{ changes?: Array<{ value?: {
+      messages?: Array<{ id?: string; from?: string; type?: string; text?: { body?: string } }>;
+      statuses?: Array<{ id?: string; status?: string }>;
+    } }> }>;
+  };
+  const changes = payload.entry?.flatMap((entry) => entry.changes ?? []) ?? [];
+  const messages = changes.flatMap((change) => change.value?.messages ?? []);
+  const statusCount = changes.reduce((count, change) => count + (change.value?.statuses?.length ?? 0), 0);
+  if (messages.length === 0) {
+    if (statusCount > 0) app.log.debug({ statusCount }, "Acknowledged WhatsApp delivery/read status updates");
+    return reply.code(200).send({ received: true, messages: 0, statuses: statusCount });
+  }
+  if (!env.WHATSAPP_ACCESS_TOKEN || !env.WHATSAPP_PHONE_NUMBER_ID || !env.WHATSAPP_GRAPH_API_VERSION) {
+    return reply.code(503).send({ error: "WhatsApp message sending is not configured." });
+  }
+  const messaging = new WhatsAppClient({ accessToken: env.WHATSAPP_ACCESS_TOKEN, phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID, graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION });
+  for (const message of messages) {
+    if (!message.id || !message.from) continue;
+    try {
+      let webhookEvent: { id: string; processedAt: Date | null; payloadJson: string | null } | null = null;
+      try {
+        webhookEvent = await prisma.webhookEvent.create({ data: {
+          provider: "whatsapp", providerEventId: message.id,
+          payloadJson: JSON.stringify({ from: message.from, type: message.type ?? "text", textBody: message.text?.body ?? null }),
+        } });
+      } catch (error) {
+        if (typeof error === "object" && error !== null && "code" in error && error.code === "P2002") {
+          webhookEvent = await prisma.webhookEvent.findUnique({
+            where: { provider_providerEventId: { provider: "whatsapp", providerEventId: message.id } },
+            select: { id: true, processedAt: true, payloadJson: true },
+          });
+          if (webhookEvent?.processedAt) continue;
+          // Older app versions recorded message IDs before processing but did not store a payload.
+          if (webhookEvent && !webhookEvent.payloadJson) {
+            await prisma.webhookEvent.update({ where: { id: webhookEvent.id }, data: { processedAt: new Date() } });
+            continue;
+          }
+        } else throw error;
+      }
+      if (!webhookEvent) throw new Error("Could not persist WhatsApp message for processing");
+      const messageText = message.type === "text" ? message.text?.body : undefined;
+      const normalizedPhone = `+${message.from!.replace(/^\+/, "")}`;
+      const phoneHash = createHash("sha256").update(normalizedPhone).digest("hex");
+      const user = await prisma.user.findUnique({
+        where: { whatsappPhoneHash: phoneHash },
+        select: { id: true, displayName: true, phoneE164: true, whatsappVerifiedAt: true, wallet: { select: { usdMicroBalance: true } } },
+      });
+      let responseText = "I couldn’t match this WhatsApp number to a Paylo account. Sign up on Paylo first.";
+      if (user) {
+        if (!user.whatsappVerifiedAt) {
+          await prisma.user.update({ where: { id: user.id }, data: { whatsappVerifiedAt: new Date() } });
+          user.whatsappVerifiedAt = new Date();
+        }
+        const command = messageText?.trim().toUpperCase() ?? "";
+        if (!messageText) {
+          responseText = "I can currently read text messages. Send HELP, BALANCE, or DEPOSIT 10000 to continue.";
+        } else if (["HELP", "MAMBO", "START"].includes(command)) {
+          responseText = `Hi ${user.displayName}! Try BALANCE to view your Paylo USD balance, or DEPOSIT 10000 to request a TZS collection. You will review and confirm before anything is collected. Reply NO to cancel.`;
+        } else if (["BALANCE", "SALIO"].includes(command)) {
+          const micro = user.wallet?.usdMicroBalance ?? 0n;
+          const cents = micro / 10_000n;
+          responseText = `Your Paylo balance is $${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")} USD (USDC equivalent).`;
+        } else if (/^(YES|Y|NDIO|NDIYO|NO|N|HAPANA)$/i.test(command)) {
+          const pending = await prisma.pendingAction.findFirst({
+            where: { userId: user.id, confirmedAt: null, expiresAt: { gt: new Date() } },
+            orderBy: { createdAt: "desc" },
+          });
+          if (!pending) responseText = "There is no active payment request to confirm. Send DEPOSIT 10000 to start a new one.";
+          else if (["NO", "N", "HAPANA"].includes(command)) {
+            await prisma.pendingAction.update({ where: { id: pending.id }, data: { confirmedAt: new Date() } });
+            responseText = "Payment request cancelled.";
+          } else {
+            const intent = JSON.parse(pending.intentJson) as { type?: string; amountTzs?: number; rateTzsPerUsd?: number; spreadBps?: number; feeTzs?: number; usdMicro?: string };
+            if (intent.type !== "DEPOSIT" || !Number.isSafeInteger(intent.amountTzs)) {
+              responseText = "I could not verify that request. Start a new one with DEPOSIT 10000.";
+            } else if (!user.whatsappVerifiedAt || !user.phoneE164) {
+              responseText = "This account has no verified WhatsApp ownership, so I cannot start a collection. Account verification will be needed first.";
+            } else if (env.SNIPPE_TEST_MODE !== "true" || !env.SNIPPE_API_KEY || !env.SNIPPE_WEBHOOK_URL || !env.STELLAR_TREASURY_SECRET) {
+              responseText = "Deposit collection is not ready: Paylo needs Snippe test credentials, a test webhook, and the treasury configuration. No payment was requested.";
+            } else if (!intent.rateTzsPerUsd || !intent.usdMicro) {
+              responseText = "This quote is outdated. Send DEPOSIT with the amount again to get a fresh quote.";
+            } else {
+              const available = await getTestnetUsdcBalance(getTestnetTreasuryPublicKey(env.STELLAR_TREASURY_SECRET));
+              const [whole, fraction = ""] = available.split(".");
+              const availableMicro = BigInt(whole || "0") * 1_000_000n + BigInt(fraction.padEnd(6, "0").slice(0, 6));
+              if (availableMicro < BigInt(intent.usdMicro)) {
+                responseText = "The Paylo testnet treasury does not have enough USDC for that quote yet. No payment was requested.";
+                await messaging.sendText(message.from!, responseText);
+                await prisma.webhookEvent.update({ where: { id: webhookEvent.id }, data: { processedAt: new Date() } });
+                continue;
+              }
+              const confirmedAt = new Date();
+              const claim = await prisma.pendingAction.updateMany({
+                where: { id: pending.id, userId: user.id, confirmedAt: null, expiresAt: { gt: confirmedAt } },
+                data: { confirmedAt },
+              });
+              if (claim.count !== 1) {
+                responseText = "That request has expired or was already handled. Send DEPOSIT 10000 to start a new request.";
+                await messaging.sendText(message.from!, responseText);
+                await prisma.webhookEvent.update({ where: { id: webhookEvent.id }, data: { processedAt: new Date() } });
+                continue;
+              }
+              const amountTzs = intent.amountTzs!;
+              const transactionId = randomUUID().replace(/-/g, "").slice(0, 24);
+              const idem = `dep-${transactionId}`;
+              const transaction = await prisma.transaction.create({ data: {
+                userId: user.id, kind: "DEPOSIT", status: "COLLECTION_PENDING", tzsAmount: BigInt(amountTzs),
+                rateTzsPerUsd: BigInt(intent.rateTzsPerUsd!), spreadBps: intent.spreadBps ?? env.DEMO_SPREAD_BPS,
+                feeTzs: BigInt(intent.feeTzs ?? env.DEMO_FEE_TZS), payloFeeTzs: BigInt(intent.feeTzs ?? env.DEMO_FEE_TZS),
+                usdMicro: BigInt(intent.usdMicro!), idempotencyKey: idem,
+              } });
+              try {
+                const names = user.displayName.trim().split(/\s+/);
+                const snippe = new SnippeClient({ apiKey: env.SNIPPE_API_KEY, testMode: true, baseUrl: env.SNIPPE_BASE_URL });
+                const collection = await snippe.createCollection({
+                  amountTzs, phoneNumber: user.phoneE164, firstName: names[0]!, lastName: names.slice(1).join(" ") || names[0]!,
+                  email: `paylo-${user.id}@example.test`, idempotencyKey: idem, webhookUrl: env.SNIPPE_WEBHOOK_URL,
+                  metadata: { payloTransactionId: transaction.id },
+                });
+                await prisma.transaction.update({ where: { id: transaction.id }, data: { snippeRef: collection.reference, providerStatus: collection.status } });
+                responseText = `Snippe has started your TZS ${formatTzs(amountTzs)} collection request (reference ${collection.reference}). Follow the mobile-money prompt. The final Paylo USD credit uses Snippe's confirmed net settlement and Paylo's agreed rate.`;
+              } catch (error) {
+                await prisma.transaction.update({ where: { id: transaction.id }, data: { status: "FAILED" } });
+                app.log.error({ err: error }, "Snippe collection request failed");
+                responseText = "I could not start the collection. No Paylo wallet balance was changed. Please try again later.";
+              }
+            }
+          }
+        } else {
+          const intent = parseWhatsAppDepositCommand(messageText);
+          if (!intent) {
+            responseText = "Try BALANCE, HELP, or DEPOSIT 10000. Paylo will ask you to confirm before starting a collection.";
+          } else if (!user.whatsappVerifiedAt) {
+            responseText = "This WhatsApp number is not verified on the account yet. We cannot start a collection until ownership is verified.";
+          } else {
+            const quote = quoteTzsToUsd({
+              tzsAmount: BigInt(intent.amountTzs), marketRateTzsPerUsd: BigInt(env.DEMO_RATE_TZS_PER_USD),
+              spreadBps: env.DEMO_SPREAD_BPS, feeTzs: BigInt(env.DEMO_FEE_TZS),
+            });
+            const quotedIntent = { ...intent, rateTzsPerUsd: env.DEMO_RATE_TZS_PER_USD, spreadBps: env.DEMO_SPREAD_BPS, feeTzs: env.DEMO_FEE_TZS, usdMicro: quote.usdMicro.toString() };
+            const pending = await prisma.pendingAction.create({ data: {
+              userId: user.id, intentJson: JSON.stringify(quotedIntent), expiresAt: new Date(Date.now() + 5 * 60_000),
+            } });
+            const quoteDollars = quote.usdMicro / 1_000_000n;
+            const quoteCents = (quote.usdMicro % 1_000_000n) / 10_000n;
+            responseText = `Review your Paylo deposit:\nTZS ${formatTzs(intent.amountTzs)}\nAgreed rate: 1 USD = ${formatTzs(env.DEMO_RATE_TZS_PER_USD)} TZS${env.DEMO_SPREAD_BPS ? ` (plus ${env.DEMO_SPREAD_BPS} bps spread)` : ""}\nEstimated fee: TZS ${formatTzs(env.DEMO_FEE_TZS)}\nEstimated Paylo USD credit: $${quoteDollars}.${quoteCents.toString().padStart(2, "0")} (USDC equivalent). Snippe fees/net settlement may change this estimate.\nReply YES to request mobile-money collection or NO to cancel. This quote expires in 5 minutes. No payment is requested until YES.`;
+          }
+        }
+      }
+      await messaging.sendText(message.from, responseText);
+      await prisma.webhookEvent.update({ where: { id: webhookEvent.id }, data: { processedAt: new Date() } });
+    } catch (error) {
+      app.log.error({ err: error, messageId: message.id }, "WhatsApp message processing failed; Meta may retry");
+      return reply.code(503).send({ error: "Message processing failed; please retry." });
+    }
+  }
+  if (statusCount > 0) app.log.debug({ statusCount }, "Acknowledged WhatsApp delivery/read status updates");
+  return reply.code(200).send({ received: true, messages: messages.length, statuses: statusCount });
+});
+
+app.get("/", async (_request, reply) => {
+  if (await getAccountSession(_request)) return reply.redirect("/dashboard");
+  return reply.type("text/html; charset=utf-8").send(signupHtml);
+});
+
+app.get("/login", async (_request, reply) => {
+  if (await getAccountSession(_request)) return reply.redirect("/dashboard");
+  return reply.type("text/html; charset=utf-8").send(loginHtml);
+});
+
+app.get("/admin/login", async (request, reply) => {
+  if (await getAdminSession(request)) return reply.redirect("/admin");
+  return reply.type("text/html; charset=utf-8").send(adminLoginHtml);
+});
+
+app.get("/admin", async (request, reply) => {
+  if (!await getAdminSession(request)) return reply.redirect("/admin/login");
+  return reply.type("text/html; charset=utf-8").send(adminDashboardHtml);
+});
+
+app.get("/dashboard", async (request, reply) => {
+  if (!await getAccountSession(request)) return reply.redirect("/login");
+  return reply.type("text/html; charset=utf-8").send(dashboardHtml);
+});
+
+const signupHtml = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#f6f7f4" />
+  <title>Sign up · Paylo</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23126b50'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='43' font-weight='700' text-anchor='middle' fill='white'%3EP%3C/text%3E%3C/svg%3E">
+  <style>
+    :root{color-scheme:light;--ink:#172a25;--muted:#728078;--line:#e5ebe6;--green:#126b50;--soft:#e8f4ee;--canvas:#f6f7f4;--amber:#8a561d;--amberbg:#fff5e8}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;background:var(--canvas);color:var(--ink);font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;grid-template-columns:1fr 1fr}.story{background:#103f32;color:white;padding:clamp(32px,7vw,100px);display:flex;flex-direction:column;justify-content:space-between;position:relative;overflow:hidden}.story:after,.story:before{content:"";position:absolute;border:1px solid #ffffff17;border-radius:50%;width:500px;height:500px;right:-230px;bottom:-190px}.story:before{width:380px;height:380px;right:-170px;bottom:-130px}.brand{display:flex;gap:10px;align-items:center;font-size:21px;font-weight:750;letter-spacing:-.7px;position:relative;z-index:1}.brand-mark{width:34px;height:34px;border-radius:10px;background:#f1fff7;color:#126b50;display:grid;place-items:center;font-size:18px}.story-copy{max-width:490px;position:relative;z-index:1;margin:60px 0}.story-kicker{font-size:11px;color:#b8dfca;font-weight:700;letter-spacing:1.5px;text-transform:uppercase}.story h1{font-size:clamp(34px,4.5vw,58px);line-height:1.08;letter-spacing:-2px;margin:17px 0}.story-copy p{font-size:15px;line-height:1.75;color:#d1e3d8;max-width:410px}.benefits{display:grid;gap:14px;margin-top:34px}.benefit{display:flex;gap:11px;align-items:center;font-size:13px;color:#e1eee5}.check{width:23px;height:23px;border:1px solid #ffffff45;border-radius:50%;display:grid;place-items:center;color:#b8dfca;font-size:12px}.story-foot{font-size:11px;color:#b3ccbd;position:relative;z-index:1}.right{display:grid;place-items:center;padding:38px 22px}.form-wrap{width:min(100%,440px)}.form-wrap h2{font-size:26px;letter-spacing:-.8px;margin:0 0 6px}.sub{margin:0 0 25px;color:var(--muted);font-size:13px}.field{margin:0 0 15px}.field label{display:block;font-size:12px;font-weight:650;margin-bottom:6px}.field input{width:100%;height:45px;padding:0 12px;background:white;border:1px solid var(--line);border-radius:9px;font:inherit;color:var(--ink);outline:none}.field input:focus{border-color:#72a58c;box-shadow:0 0 0 3px #126b5014}.field small{display:block;color:var(--muted);font-size:10px;margin-top:5px}.submit{width:100%;height:46px;border:0;border-radius:9px;background:var(--green);color:white;font:inherit;font-weight:700;cursor:pointer;margin-top:5px}.submit:hover{background:#0f5c45}.submit:disabled{opacity:.65;cursor:wait}.notice{display:flex;gap:9px;padding:11px 12px;border-radius:9px;background:var(--amberbg);color:var(--amber);font-size:11px;line-height:1.5;margin:17px 0}.notice b{font-size:14px}.error{min-height:20px;color:#b44646;font-size:12px;margin:9px 0 0}.existing{margin-top:19px;text-align:center;color:var(--muted);font-size:12px}.existing a{color:var(--green);font-weight:650;text-decoration:none}.secure{display:flex;justify-content:center;gap:7px;align-items:center;margin-top:24px;color:#86928b;font-size:10px}
+    @media(max-width:760px){body{grid-template-columns:1fr}.story{display:none}.right{padding:30px 20px;min-height:100vh}.form-wrap{max-width:460px}.form-wrap:before{content:"P  paylo";display:block;color:var(--green);font-size:20px;font-weight:750;letter-spacing:-.6px;margin-bottom:40px}.form-wrap h2{font-size:25px}}
+  </style>
+
+</head>
+<body>
+  <section class="story" aria-label="About Paylo">
+    <div class="brand"><span class="brand-mark">P</span>paylo</div>
+    <div class="story-copy">
+      <div class="story-kicker">A simpler way to manage money</div>
+      <h1>Your money.<br/>Your way.</h1>
+      <p>Paylo is building a WhatsApp-first way to hold dollar value and move money in Tanzania. Create your account to get started.</p>
+      <div class="benefits"><div class="benefit"><span class="check">✓</span>One account for your Paylo wallet</div><div class="benefit"><span class="check">✓</span>Connect the WhatsApp number you use</div><div class="benefit"><span class="check">✓</span>See every step before confirming a payment</div></div>
+    </div>
+    <div class="story-foot">Paylo · Tanzania</div>
+  </section>
+  <main class="right">
+    <div class="form-wrap">
+      <h2>Create your account</h2>
+      <p class="sub">Enter your details to get your Paylo account number.</p>
+      <form id="signupForm">
+        <div class="field"><label for="displayName">Full name</label><input id="displayName" name="displayName" autocomplete="name" minlength="2" maxlength="60" required placeholder="e.g. Amina Hassan" /></div>
+        <div class="field"><label for="phone">Mobile number</label><input id="phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" required placeholder="+255 712 345 678" /><small>Use a Tanzania mobile number.</small></div>
+        <div class="field"><label for="whatsappPhone">WhatsApp number</label><input id="whatsappPhone" name="whatsappPhone" type="tel" inputmode="tel" autocomplete="tel" required placeholder="+255 712 345 678" /><small>Enter the number you want to chat with Paylo from. It can be the same number.</small></div>
+        <div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="new-password" minlength="10" maxlength="128" required /><small>Use at least 10 characters. Paylo stores a password hash, not your password.</small></div>
+        <button class="submit" id="submitSignup" type="submit">Create Paylo account</button>
+        <div class="error" id="signupError" role="alert" aria-live="polite"></div>
+      </form>
+      <div class="notice"><b>!</b><span>Phone ownership is not yet verified. Never reuse a password from another account.</span></div>
+      <div class="existing">Already have a Paylo account? <a href="/login">Sign in</a></div>
+      <div class="secure">◈ &nbsp;Your number is used for account setup and future verification.</div>
+    </div>
+  </main>
+  <script>
+    document.getElementById('signupForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = document.getElementById('submitSignup'); const error = document.getElementById('signupError');
+      button.disabled = true; button.textContent = 'Creating your account…'; error.textContent = '';
+      try {
+        const response = await fetch('/api/signup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
+          displayName: document.getElementById('displayName').value,
+          phone: document.getElementById('phone').value,
+          whatsappPhone: document.getElementById('whatsappPhone').value,
+          password: document.getElementById('password').value,
+        }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not create your account. Please try again.');
+        sessionStorage.setItem('payloWelcome', JSON.stringify({ accountNumber: result.accountNumber, displayName: result.displayName }));
+        window.location.assign('/dashboard');
+      } catch (err) {
+        error.textContent = err.message;
+        button.disabled = false; button.textContent = 'Create Paylo account';
+      }
+    });
+  </script>
+</body>
+</html>`;
+
+const loginHtml = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f6f7f4"><title>Sign in · Paylo</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23126b50'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='43' font-weight='700' text-anchor='middle' fill='white'%3EP%3C/text%3E%3C/svg%3E">
+<style>:root{--ink:#172a25;--muted:#728078;--line:#e5ebe6;--green:#126b50;--canvas:#f6f7f4}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--canvas);color:var(--ink);font:14px/1.5 Inter,system-ui,sans-serif;padding:22px}.card{width:min(100%,420px);background:#fff;border:1px solid var(--line);border-radius:16px;padding:32px;box-shadow:0 12px 40px #1b35230b}.brand{color:var(--green);font-weight:750;font-size:20px;margin-bottom:30px}.mark{display:inline-grid;place-items:center;background:var(--green);color:white;width:32px;height:32px;border-radius:9px;margin-right:8px}.card h1{font-size:25px;letter-spacing:-.6px;margin:0 0 5px}.sub{color:var(--muted);margin:0 0 24px;font-size:13px}.field{margin:16px 0}.field label{display:block;font-weight:650;font-size:12px;margin-bottom:6px}.field input{width:100%;height:45px;padding:0 12px;border:1px solid var(--line);border-radius:9px;font:inherit}.submit{width:100%;height:46px;border:0;border-radius:9px;background:var(--green);color:#fff;font:inherit;font-weight:700;cursor:pointer}.error{min-height:22px;color:#b44646;font-size:12px;margin-top:10px}.foot{text-align:center;color:var(--muted);font-size:12px;margin-top:20px}.foot a{color:var(--green);font-weight:650;text-decoration:none}</style></head>
+<body><main class="card"><div class="brand"><span class="mark">P</span>paylo</div><h1>Welcome back</h1><p class="sub">Sign in to view your Paylo wallet.</p><form id="loginForm"><div class="field"><label for="phone">Mobile number</label><input id="phone" type="tel" inputmode="tel" autocomplete="username" required placeholder="+255 712 345 678"></div><div class="field"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required maxlength="128"></div><button class="submit" id="submitLogin">Sign in</button><div class="error" id="error" role="alert" aria-live="polite"></div></form><div class="foot">New to Paylo? <a href="/">Create an account</a> in the project terminal.</div></main>
+<script>document.getElementById('loginForm').addEventListener('submit',async event=>{event.preventDefault();const button=document.getElementById('submitLogin'),error=document.getElementById('error');button.disabled=true;button.textContent='Signing in…';error.textContent='';try{const response=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({phone:document.getElementById('phone').value,password:document.getElementById('password').value})});const result=await response.json();if(!response.ok)throw new Error(result.error||'Could not sign in.');window.location.assign('/dashboard')}catch(err){error.textContent=err.message;button.disabled=false;button.textContent='Sign in'}});</script></body></html>`;
+
+const adminLoginHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paylo Console | Sign in</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%234659c8'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='43' font-weight='700' text-anchor='middle' fill='white'%3EP%3C/text%3E%3C/svg%3E"><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f2f4f8;color:#172033;font:14px/1.5 system-ui,sans-serif;padding:20px}.card{width:min(100%,410px);background:white;border:1px solid #e1e7e2;border-radius:15px;padding:30px}.brand{color:#4659c8;font-weight:750;font-size:20px;margin-bottom:28px}.badge{font-size:10px;color:#8a561d;background:#e8ecff;color:#4053bd;border-radius:20px;padding:5px 8px;margin-left:8px}h1{font-size:24px;margin:0}.sub{font-size:13px;color:#728078;margin:5px 0 22px}label{display:block;font-size:12px;font-weight:650;margin:15px 0 6px}input{width:100%;height:44px;padding:0 11px;border:1px solid #dce4dd;border-radius:8px;font:inherit;box-sizing:border-box}button{width:100%;height:44px;margin-top:18px;background:#4659c8;color:#fff;border:0;border-radius:8px;font-weight:700;font-size:14px;cursor:pointer}.error{min-height:22px;color:#b44646;font-size:12px;margin-top:8px}</style></head><body><main class="card"><div class="brand">Paylo Console <span class="badge">OPERATOR ACCESS</span></div><h1>Sign in to Console</h1><p class="sub">Separate credentials for Paylo operators.</p><form id="form"><label for="username">Admin username</label><input id="username" autocomplete="username" required><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required><button id="submit">Sign in</button><div id="error" class="error" role="alert"></div></form></main><script>document.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const b=document.getElementById('submit'),err=document.getElementById('error');b.disabled=true;b.textContent='Signing in…';err.textContent='';try{const r=await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:document.getElementById('username').value,password:document.getElementById('password').value})});const d=await r.json();if(!r.ok)throw new Error(d.error||'Sign in failed.');location.assign('/admin')}catch(x){err.textContent=x.message;b.disabled=false;b.textContent='Sign in'}});</script></body></html>`;
+
+const adminDashboardHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f2f4f8"><meta name="description" content="Paylo operations dashboard for account, payment and treasury activity."><title>Paylo Console</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%234659c8'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='43' font-weight='700' text-anchor='middle' fill='white'%3EP%3C/text%3E%3C/svg%3E"><style>
+:root{--ink:#182721;--muted:#748078;--line:#e3e9e4;--green:#126b50;--bg:#f4f6f4;--amber:#925b18;--red:#a7443f}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 system-ui,sans-serif}.wrap{max-width:1500px;margin:auto;padding:26px}.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px}.brand{font-size:21px;font-weight:750}.badge{font-size:10px;background:#fff2df;color:var(--amber);padding:5px 8px;border-radius:18px;margin-left:7px}button{font:inherit;cursor:pointer}.btn{border:1px solid var(--line);background:#fff;padding:8px 12px;border-radius:8px}.title{margin:0;font-size:24px}.intro{margin:5px 0 20px;color:var(--muted)}.metrics{display:grid;grid-template-columns:repeat(6,minmax(130px,1fr));gap:12px;margin:18px 0}.metric,.panel{background:#fff;border:1px solid var(--line);border-radius:12px}.metric{padding:15px}.metric span{display:block;color:var(--muted);font-size:11px}.metric strong{display:block;margin-top:7px;font-size:22px;letter-spacing:-.4px}.panel{padding:16px;margin:14px 0}.panel h2{font-size:15px;margin:0 0 12px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:left;border-top:1px solid #edf0ed;padding:9px 8px;font-size:11px;vertical-align:top}th{color:var(--muted);font-weight:650}td small{display:block;color:var(--muted);font-size:10px;margin-top:2px}.status{font-weight:700}.failed,.unprocessed{color:var(--red)}.pending{color:var(--amber)}.ok{color:var(--green)}.empty{color:var(--muted);padding:16px 0}.error{color:var(--red);padding:10px 0}@media(max-width:1050px){.metrics{grid-template-columns:repeat(3,1fr)}}@media(max-width:620px){.wrap{padding:16px}.metrics{grid-template-columns:repeat(2,1fr)}.metric strong{font-size:18px}.head{align-items:flex-start}}
+.admin-shell{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:100vh;transition:grid-template-columns .26s cubic-bezier(.2,.7,.2,1)}.admin-sidebar{position:sticky;top:0;height:100vh;padding:25px 16px;background:#fbfcfa;border-right:1px solid var(--line);display:flex;flex-direction:column}.admin-brand{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:750;padding:0 9px 34px}.admin-mark{width:32px;height:32px;display:grid;place-items:center;background:var(--green);color:white;border-radius:10px}.admin-nav-label{padding:0 10px;color:#98a19b;font-size:10px;font-weight:700;letter-spacing:1px;margin-bottom:9px}.admin-nav{display:grid;gap:4px}.admin-nav a{display:flex;gap:12px;align-items:center;padding:11px 10px;border-radius:9px;color:#66736b;text-decoration:none}.admin-nav a:hover,.admin-nav a.active{background:#e8f4ee;color:var(--green);font-weight:650}.admin-nav-icon{width:34px;height:34px;flex:0 0 34px;display:grid;place-items:center;border-radius:9px;background:#f0f3f0;color:#758078;transition:background .18s ease,color .18s ease}.admin-nav a:hover .admin-nav-icon,.admin-nav a.active .admin-nav-icon{background:#d5ebe0;color:var(--green)}.admin-nav-icon svg{display:block;width:18px;height:18px}.admin-sidebar{transition:padding .24s ease}.admin-nav a{transition:color .18s ease,background .18s ease,padding .24s ease,gap .24s ease}.metric-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.admin-shell .metric .metric-icon{width:30px;height:30px;flex:0 0 30px;border-radius:9px;background:#e8f4ee;color:var(--green);display:grid;place-items:center}.admin-shell .metric .metric-icon svg{display:block;width:16px;height:16px}.admin-side-foot{margin-top:auto;border-top:1px solid var(--line);padding:15px 10px 0;color:var(--muted);font-size:11px}.admin-toggle{border:1px solid var(--line);background:#fff;border-radius:8px;width:36px;height:36px;color:var(--muted);margin-right:9px}.admin-title-wrap{display:flex;align-items:center;gap:8px}.admin-shell.collapsed{grid-template-columns:78px minmax(0,1fr)}.admin-shell.collapsed .admin-sidebar{padding-left:11px;padding-right:11px}.admin-shell.collapsed .admin-brand{justify-content:center;padding-left:0;padding-right:0}.admin-shell.collapsed .admin-brand-name,.admin-shell.collapsed .admin-nav-text{opacity:0;visibility:hidden;max-width:0;overflow:hidden;transition:opacity .18s ease,max-width .24s ease}.admin-shell.collapsed .admin-nav-label,.admin-shell.collapsed .admin-side-foot{opacity:0;visibility:hidden;max-height:0;margin:0;padding-top:0;padding-bottom:0;overflow:hidden;transition:opacity .18s ease,max-height .24s ease}.admin-shell.collapsed .admin-nav a{justify-content:center;padding-left:8px;padding-right:8px}.admin-shell.collapsed .admin-nav-icon{width:auto}.admin-shell.collapsed .admin-brand-name,.admin-shell.collapsed .admin-nav-text{opacity:0;visibility:hidden;max-width:0;overflow:hidden;transition:opacity .18s ease,max-width .24s ease}.admin-shell[data-page="overview"] [data-admin-view]:not([data-admin-view="overview"]),.admin-shell[data-page="transactions"] [data-admin-view]:not([data-admin-view="transactions"]),.admin-shell[data-page="reconciliation"] [data-admin-view]:not([data-admin-view="reconciliation"]),.admin-shell[data-page="customers"] [data-admin-view]:not([data-admin-view="customers"]),.admin-shell[data-page="webhooks"] [data-admin-view]:not([data-admin-view="webhooks"]),.admin-shell[data-page="flags"] [data-admin-view]:not([data-admin-view="flags"]){display:none!important}.admin-shell .wrap{max-width:none;width:100%;padding:32px clamp(20px,3.3vw,52px)}.admin-shell .title{font-size:29px;letter-spacing:-.8px}.admin-shell .panel{box-shadow:0 8px 28px #1b352308;border-radius:14px;padding:19px}.admin-shell .metric{box-shadow:0 5px 18px #1b352306}.admin-shell .metrics{grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}.admin-shell .metric strong{font-size:21px}.admin-shell table{min-width:820px}.admin-shell .intro{line-height:1.6}
+@media(max-width:850px){.admin-shell{grid-template-columns:210px minmax(0,1fr)}.admin-shell.collapsed{grid-template-columns:78px minmax(0,1fr)}.admin-shell .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-shell .wrap{padding:24px 18px}}
+@media(max-width:650px){.admin-shell{display:block}.admin-sidebar{display:flex;position:fixed;z-index:11;left:0;top:0;bottom:0;width:260px;transform:translateX(-105%);visibility:hidden;box-shadow:12px 0 36px #18272122;transition:transform .24s ease,visibility .24s}.admin-shell.mobile-open .admin-sidebar{transform:translateX(0);visibility:visible}.admin-shell:after{content:"";position:fixed;inset:0;background:#172a2555;z-index:10;opacity:0;visibility:hidden;transition:opacity .2s ease,visibility .2s}.admin-shell.mobile-open:after{opacity:1;visibility:visible}.admin-shell.collapsed .admin-brand-name,.admin-shell.collapsed .admin-nav-text{opacity:1;visibility:visible;max-width:200px}.admin-shell.collapsed .admin-nav-label,.admin-shell.collapsed .admin-side-foot{opacity:1;visibility:visible;max-height:40px;margin-bottom:9px;padding-top:0;padding-bottom:0}.admin-shell.collapsed .admin-brand{justify-content:flex-start;padding:0 9px 34px}.admin-shell.collapsed .admin-nav a{justify-content:flex-start;padding:11px 10px}.admin-shell .wrap{padding:20px 14px}.admin-shell .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-shell .head{align-items:center}.admin-shell .title{font-size:25px}}<style>
+:root{--ink:#172033;--muted:#657189;--line:#e0e5ed;--green:#4659c8;--bg:#f2f4f8;--amber:#8f591a;--red:#a7444b}
+body{background:#f2f4f8;color:#172033;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+.admin-sidebar{background:#111b31;border-right-color:#27344c;color:#eef2ff}
+.admin-brand{color:#fff;letter-spacing:-.3px}
+.admin-mark{background:#5368dc;border-radius:9px;box-shadow:0 5px 15px #080f2540}
+.admin-nav-label{color:#8491ab}
+.admin-nav a{color:#bcc7da}
+.admin-nav a:hover,.admin-nav a.active{background:#263451;color:#fff}
+.admin-nav-icon{background:#1a2840;color:#aab8d0}
+.admin-nav a:hover .admin-nav-icon,.admin-nav a.active .admin-nav-icon{background:#4c61cf;color:#fff}
+.admin-side-foot{border-top-color:#2a3850;color:#96a3bb}
+.admin-shell .wrap{max-width:1600px;padding:32px 40px}
+.admin-shell .head{padding-bottom:17px;border-bottom:1px solid #e0e5ed;margin-bottom:29px}
+.admin-shell .badge{background:#e8ecff;color:#3f52b7;letter-spacing:.7px}
+.console-kicker{font-size:10px;font-weight:750;letter-spacing:1.4px;color:#5264c4;margin:0 0 5px}
+.admin-shell .title{font-size:32px;letter-spacing:-1.1px;color:#172033}
+.admin-shell .intro{color:#69758a}
+.admin-shell .metric,.admin-shell .panel{border-color:#e1e6ef;border-radius:15px;box-shadow:0 5px 22px #24314b08}
+.admin-shell .metric{padding:18px}
+.admin-shell .metric strong{color:#172033}
+.admin-shell .metric .metric-icon{background:#edf0ff;color:#4c5fc4}
+.admin-shell .panel{padding:20px;margin:16px 0}
+.admin-shell .panel h2{font-size:16px;letter-spacing:-.2px}
+.admin-shell table th{background:#f6f7fb;color:#59657c;border-color:#e9ecf2}
+.admin-shell table td{border-color:#edf0f4}
+.admin-shell .btn,.admin-shell .admin-toggle{border-color:#dfe4ed;color:#34415a;border-radius:9px}
+.admin-shell .btn:hover,.admin-shell .admin-toggle:hover{background:#eef1f7}
+.admin-shell .admin-nav a:focus-visible,.admin-shell button:focus-visible{outline:3px solid #98a7ff;outline-offset:2px}
+</style></head><body><div class="admin-shell" id="adminShell" data-page="overview"><aside class="admin-sidebar"><div class="admin-brand"><span class="admin-mark">P</span><span class="admin-brand-name">Console</span></div><div class="admin-nav-label">OPERATIONS</div><nav class="admin-nav"><a class="active" href="#overview"><span class="admin-nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span><span class="admin-nav-text">Overview</span></a><a href="#transactions"><span class="admin-nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h15m0 0-3-3m3 3-3 3M20 16H5m0 0 3 3m-3-3 3-3"/></svg></span><span class="admin-nav-text">Transactions</span></a><a href="#reconciliation"><span class="admin-nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-9a4 4 0 0 0-4 4v2m0 0 3-3m-3 3-3-3M4 17h9a4 4 0 0 0 4-4v-2m0 0-3 3m3-3 3 3"/></svg></span><span class="admin-nav-text">Reconciliation</span></a><a href="#customers"><span class="admin-nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="9" cy="8" r="3"/><path d="M3.5 20c.5-3.1 2.4-5 5.5-5s5 1.9 5.5 5M16 5.5a3 3 0 0 1 0 5.5m1 4c2 .6 3.2 2.1 3.5 4.5"/></svg></span><span class="admin-nav-text">Customers</span></a><a href="#webhooks"><span class="admin-nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8 4 12l4 4m8-8 4 4-4 4M14 5l-4 14"/></svg></span><span class="admin-nav-text">Webhooks</span></a><a href="#flags"><span class="admin-nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.8 20h18.4L12 3Z"/><path d="M12 9v5m0 3h.01"/></svg></span><span class="admin-nav-text">Review flags</span></a></nav><div class="admin-side-foot">INTERNAL OPERATIONS · PAYLO</div></aside><main class="wrap"><header class="head"><div class="brand">Paylo Console <span class="badge">INTERNAL</span></div><div><button class="admin-toggle" id="adminSidebarToggle" aria-label="Toggle navigation" title="Toggle navigation">&#9776;</button><button class="btn" id="refresh">Refresh data</button> <button class="btn" id="logout">Sign out</button></div></header><div class="console-kicker" data-admin-view="overview">INTERNAL OPERATIONS</div><h1 class="title" id="overview" data-admin-view="overview">Console overview</h1><p class="intro" data-admin-view="overview">Monitor Paylo activity, pricing, collections, and treasury coverage.</p><div id="error" class="error"></div><section class="metrics" id="metrics" data-admin-view="overview"><div class="metric"><span>Loading admin data</span><strong>…</strong></div></section><section class="panel" id="revenue" data-admin-view="overview"><h2>Paylo earnings and pricing</h2><p id="revenueInfo" class="intro">Loading completed-deposit revenue…</p></section><section class="panel" id="treasury" data-admin-view="overview"><h2>Treasury backing</h2><p id="treasuryInfo" class="intro">Loading treasury status…</p></section><section class="panel" id="transactions" data-admin-view="transactions"><h2>Recent transactions</h2><div class="scroll" id="transactionTable"></div></section><section class="panel" id="reconciliation" data-admin-view="reconciliation"><h2>Deposit reconciliation</h2><p class="intro" id="reconciliationSummary">Compare Snippe confirmations, saved quote calculations and internal USD ledger credits. Showing the latest 100 deposits.</p><div class="scroll" id="reconciliationTable"></div></section><section class="panel" id="customers" data-admin-view="customers"><h2>Recent customer accounts</h2><div class="scroll" id="users"></div></section><section class="panel" id="webhooks" data-admin-view="webhooks"><h2>Recent webhook events</h2><div class="scroll" id="webhookTable"></div></section><section class="panel" id="flags" data-admin-view="flags"><h2>Risk and review flags</h2><div class="scroll" id="flagTable"></div></section></main></div><script>
+const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtUsd=m=>'$'+(Number(BigInt(m)/10000n)/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const fmtTzs=m=>Number(BigInt(m)).toLocaleString('en-US')+' TZS';
+const fmtUsdc=v=>v===null?'Unavailable':Number(v).toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1});
+function table(headers,rows){if(!rows.length)return '<div class="empty">No records yet.</div>';return '<table><thead><tr>'+headers.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>'}
+const metricIcons=['<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3"/><path d="M3.5 20c.5-3.1 2.4-5 5.5-5s5 1.9 5.5 5M16 5.5a3 3 0 0 1 0 5.5m1 4c2 .6 3.2 2.1 3.5 4.5"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h15m0 0-3-3m3 3-3 3M20 16H5m0 0 3 3m-3-3 3-3"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h5"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18m5-13c0-1.7-2.2-3-5-3S7 6.3 7 8s2.2 3 5 3 5 1.3 5 3-2.2 3-5 3-5-1.3-5-3"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19h16M6 16l4-5 3 2 5-7"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18m-9-9c3 3.5 3 14.5 0 18m0-18c-3 3.5-3 14.5 0 18"/></svg>'];async function load(){const error=document.getElementById('error');error.textContent='';try{const r=await fetch('/api/admin/overview');if(r.status===401){location.assign('/admin/login');return}const d=await r.json();if(!r.ok)throw new Error(d.error||'Could not load admin data.');const m=d.metrics;document.getElementById('treasuryInfo').innerHTML='Treasury address: <code>'+esc(d.treasury.publicKey||'Not configured')+'</code><br>On-chain USDC: '+esc(fmtUsdc(d.treasury.usdcBalance))+'<br>Internal customer USD liabilities: '+esc(fmtUsd(m.customerLiabilitiesMicro))+'<br>Available treasury USDC after liabilities: '+(d.treasury.availableUsdcMicro===null?'Unavailable':fmtUsd(d.treasury.availableUsdcMicro))+'<br>Backing status: <span class="'+(d.treasury.coverageStatus==='BACKED'?'ok':d.treasury.coverageStatus==='SHORTFALL'?'failed':'pending')+'">'+esc(d.treasury.coverageStatus)+'</span>'+(d.treasury.error?'<br><span class="pending">'+esc(d.treasury.error)+'</span>':'')+'<br><small>Completed TZS figures are gross Snippe confirmations; settlement cash availability remains with Snippe until paid out. Customer USD credits are internal ledger entries. Treasury USDC is a shared testnet backing indicator; no individual on-chain transfer is sent.</small>';document.getElementById('metrics').innerHTML=[['Customers',m.userCount],['Transactions',m.transactionCount],['Pending',m.pendingCount],['Failed / expired',m.failedCount],['Completed TZS collections',fmtTzs(m.completedTzs)],['USD credited',fmtUsd(m.completedUsdMicro)],['Customer liabilities',fmtUsd(m.customerLiabilitiesMicro)],['Treasury USDC',fmtUsdc(d.treasury.usdcBalance)],['Gross Paylo revenue',fmtTzs(m.grossRevenueTzs)]].map(([a,b],i)=>'<article class="metric"><div class="metric-head"><span>'+esc(a)+'</span><span class="metric-icon" aria-hidden="true">'+metricIcons[i%metricIcons.length]+'</span></div><strong>'+esc(b)+'</strong></article>').join('');document.getElementById('revenueInfo').innerHTML='Completed deposits to date: <strong>'+esc(fmtTzs(m.grossRevenueTzs))+'</strong> estimated gross Paylo earnings before operating costs.<br>Paylo fixed fees: '+esc(fmtTzs(m.payloFeesTzs))+'<br>Estimated rate-spread revenue: '+esc(fmtTzs(m.spreadRevenueTzs))+'<br>Snippe provider fees (excluded from Paylo earnings): '+esc(fmtTzs(m.providerFeesTzs))+'<br><br>Current quote settings: 1 USD = '+esc(Number(m.pricing.marketRateTzsPerUsd).toLocaleString('en-US'))+' TZS market rate, '+esc(m.pricing.spreadBps)+' bps Paylo spread, and '+esc(fmtTzs(m.pricing.fixedFeeTzs))+' fixed Paylo fee per deposit. Revenue is counted only for completed deposits.';
+document.getElementById('transactionTable').innerHTML=table(['Created','Customer','Mobile','Type','Status','TZS','USD credited','Fee','Snippe ref'],d.transactions.map(t=>'<tr><td>'+esc(new Date(t.createdAt).toLocaleString())+'</td><td>'+esc(t.customer)+'<small>'+esc(t.accountNumber)+'</small></td><td>'+esc(t.phone)+'</td><td>'+esc(t.kind)+'</td><td class="status '+(/FAILED|EXPIRED/.test(t.status)?'failed':/PENDING|PAID|DEBITED/.test(t.status)?'pending':'ok')+'">'+esc(t.status)+'</td><td>'+esc(fmtTzs(t.tzsAmount))+'</td><td>'+esc(fmtUsd(t.usdMicro))+'</td><td>'+esc(fmtTzs(t.feeTzs))+'</td><td>'+esc(t.snippeRef)+'</td></tr>'));
+const reconciliation=d.reconciliation||[];const recCounts={RECONCILED:0,MISMATCH:0,PENDING:0,NOT_SETTLED:0};reconciliation.forEach(x=>recCounts[x.reconciliationStatus]=(recCounts[x.reconciliationStatus]||0)+1);document.getElementById('reconciliationSummary').textContent=recCounts.RECONCILED+' reconciled · '+recCounts.MISMATCH+' mismatches · '+recCounts.PENDING+' pending · '+recCounts.NOT_SETTLED+' failed/expired · latest '+reconciliation.length+' deposits shown.';document.getElementById('reconciliationTable').innerHTML=table(['Created','Customer','Snippe ref / status','Collection','Fee','Saved effective rate','Expected USD','Ledger USD','Reconciliation'],reconciliation.map(x=>{const state=x.reconciliationStatus;const cls=state==='RECONCILED'?'ok':state==='MISMATCH'?'failed':'pending';const expected=x.expectedUsdMicro===null?'—':fmtUsd(x.expectedUsdMicro);const ledger=x.ledgerUsdMicro===null?'—':fmtUsd(x.ledgerUsdMicro);const rate=x.effectiveRateTzsPerUsd?'1 USD = '+esc(x.effectiveRateTzsPerUsd)+' TZS':'Unavailable';const details=x.issues.length?x.issues.join('; '):state==='RECONCILED'?'Snippe, quote and ledger agree':state==='PENDING'?'Awaiting verified payment completion':state==='NOT_SETTLED'?'Payment did not complete':'Review required';return '<tr><td>'+esc(new Date(x.createdAt).toLocaleString())+'</td><td>'+esc(x.customer)+'<small>'+esc(x.accountNumber)+'</small></td><td>'+esc(x.snippeRef)+'<small>'+esc(x.providerStatus||'No provider status')+'</small></td><td>'+esc(fmtTzs(x.tzsAmount))+'</td><td>'+esc(fmtTzs(x.feeTzs))+'</td><td>'+rate+'<small>Market '+esc(x.marketRateTzsPerUsd)+' · spread '+esc(x.spreadBps)+' bps</small></td><td>'+esc(expected)+'</td><td>'+esc(ledger)+'</td><td class="'+cls+'">'+esc(state.replace('_',' '))+'<small>'+esc(details)+'</small></td></tr>'}));document.getElementById('users').innerHTML=table(['Account','Name','Mobile','Phone verified','WhatsApp verified','Created'],d.users.map(u=>'<tr><td>'+esc(u.accountNumber)+'</td><td>'+esc(u.displayName)+'</td><td>'+esc(u.phone)+'</td><td>'+ (u.phoneVerified?'Yes':'No')+'</td><td>'+ (u.whatsappVerified?'Yes':'No')+'</td><td>'+esc(new Date(u.createdAt).toLocaleString())+'</td></tr>'));
+document.getElementById('webhookTable').innerHTML='<p class="intro">'+esc(m.webhookCount)+' total events · '+esc(m.pendingWebhookCount)+' unprocessed</p>'+table(['Received','Provider','Event ID','Processed'],d.webhooks.map(w=>'<tr><td>'+esc(new Date(w.receivedAt).toLocaleString())+'</td><td>'+esc(w.provider)+'</td><td>'+esc(w.providerEventId)+'</td><td class="'+(w.processedAt?'ok':'unprocessed')+'">'+(w.processedAt?esc(new Date(w.processedAt).toLocaleString()):'Needs review')+'</td></tr>'));
+document.getElementById('flagTable').innerHTML=table(['Created','Transaction','Code','Details'],d.riskFlags.map(f=>'<tr><td>'+esc(new Date(f.createdAt).toLocaleString())+'</td><td>'+esc(f.transactionId)+'</td><td class="pending">'+esc(f.code)+'</td><td>'+esc(f.explanation)+'</td></tr>'));
+}catch(e){error.textContent=e.message}}document.getElementById('adminSidebarToggle').addEventListener('click',()=>{const shell=document.getElementById('adminShell');if(window.matchMedia('(max-width: 650px)').matches)shell.classList.toggle('mobile-open');else{shell.classList.toggle('collapsed');localStorage.setItem('payloAdminSidebarCollapsed',String(shell.classList.contains('collapsed')))}});if(localStorage.getItem('payloAdminSidebarCollapsed')==='true')document.getElementById('adminShell').classList.add('collapsed');const adminNavLinks=[...document.querySelectorAll('.admin-nav a')];function showAdminPage(page,writeHash=true){if(!adminNavLinks.some(link=>link.hash==='#'+page))page='overview';const shell=document.getElementById('adminShell');shell.dataset.page=page;adminNavLinks.forEach(link=>{const active=link.hash==='#'+page;link.classList.toggle('active',active);if(active)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current')});shell.classList.remove('mobile-open');window.scrollTo({top:0,behavior:'smooth'});if(writeHash)history.replaceState(null,'','#'+page)}adminNavLinks.forEach(link=>link.addEventListener('click',event=>{event.preventDefault();showAdminPage(link.hash.slice(1))}));showAdminPage(location.hash.slice(1),false);document.getElementById('refresh').addEventListener('click',load);document.getElementById('logout').addEventListener('click',async()=>{await fetch('/api/admin/logout',{method:'POST'});location.assign('/admin/login')});load();</script></body></html>`;
+
+const dashboardHtml = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#f6f7f4" />
+  <meta name="description" content="View your Paylo balance, account details and recent activity." />
+  <title>Paylo | Money, made simple</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23126b50'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='43' font-weight='700' text-anchor='middle' fill='white'%3EP%3C/text%3E%3C/svg%3E">
+  <style>.shell[data-page="overview"] [data-user-views]:not([data-user-views~="overview"]),.shell[data-page="transactions"] [data-user-views]:not([data-user-views~="transactions"]),.shell[data-page="wallet"] [data-user-views]:not([data-user-views~="wallet"]),.shell[data-page="exchange-rate"] [data-user-views]:not([data-user-views~="exchange-rate"]){display:none!important}.shell[data-page="transactions"] .activity,.shell[data-page="exchange-rate"] .rate-card{grid-column:1/-1}</style>
+  <style>
+    .deposit-dialog{width:min(94vw,470px);max-height:90vh;overflow:auto;border:1px solid var(--line);border-radius:16px;padding:24px;background:#fff;color:var(--ink);box-shadow:0 24px 80px #14291f35}.deposit-dialog::backdrop{background:#172a2566;backdrop-filter:blur(2px)}.deposit-dialog-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}.deposit-dialog-head .eyebrow{font-size:10px}.deposit-dialog h2{font-size:22px;letter-spacing:-.5px;margin:0}.deposit-close{width:32px;height:32px;border:1px solid var(--line);border-radius:9px;background:#fff;font-size:20px;line-height:1;cursor:pointer}.deposit-copy{font-size:12px;line-height:1.6;color:var(--muted);margin:10px 0 20px}.deposit-label{display:block;font-weight:650;font-size:12px;margin-bottom:7px}.deposit-input-wrap{height:46px;display:flex;align-items:center;gap:10px;padding:0 12px;border:1px solid var(--line);border-radius:9px}.deposit-input-wrap span{font-size:11px;color:var(--muted);font-weight:650}.deposit-input-wrap input{min-width:0;width:100%;height:100%;border:0;outline:0;font:inherit;color:var(--ink);background:transparent}.deposit-hint{display:block;color:var(--muted);font-size:10px;margin-top:6px}.deposit-primary,.deposit-secondary{min-height:42px;border-radius:9px;padding:0 14px;font-size:12px;font-weight:650;cursor:pointer}.deposit-primary{border:1px solid var(--green);background:var(--green);color:white}.deposit-primary:disabled{opacity:.5;cursor:not-allowed}.deposit-dialog form>.deposit-primary{width:100%;margin-top:17px}.quote-panel{border-top:1px solid var(--line);margin-top:20px;padding-top:17px}.quote-panel h3{font-size:14px;margin:0 0 11px}.quote-row{display:flex;justify-content:space-between;gap:15px;padding:9px 0;border-bottom:1px solid #f0f2ef;font-size:12px}.quote-row span{color:var(--muted)}.quote-row strong{text-align:right}.quote-total{font-size:14px;color:var(--green)}.quote-total span{color:var(--ink)}.quote-footnote{font-size:10px;line-height:1.6;color:var(--muted);margin:12px 0}.quote-feedback{min-height:18px;color:var(--amber);font-size:11px;line-height:1.5;margin:8px 0}.deposit-dialog-actions{display:flex;justify-content:flex-end;gap:8px}.deposit-secondary{border:1px solid var(--line);background:#fff}.status.pending{background:var(--amber-bg);color:var(--amber)}.status.failed{background:var(--red-bg);color:var(--red)}
+  </style>
+  <style>
+    :root{color-scheme:light;--ink:#172a25;--muted:#72807a;--line:#e8ece8;--paper:#fff;--canvas:#f6f7f4;--green:#126b50;--soft:#e8f4ee;--amber:#a15c16;--amber-bg:#fff5e8;--red:#b44646;--red-bg:#fff0ed;--shadow:0 10px 35px #1b35230b}
+    *{box-sizing:border-box}body{margin:0;background:var(--canvas);color:var(--ink);font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}button{font:inherit;color:inherit}.shell{max-width:1440px;margin:auto;min-height:100vh;display:grid;grid-template-columns:238px minmax(0,1fr);transition:grid-template-columns .26s cubic-bezier(.2,.7,.2,1)}
+    aside{border-right:1px solid var(--line);padding:26px 16px;background:#fbfcfa;display:flex;flex-direction:column}.brand{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:750;letter-spacing:-.7px;padding:0 12px 34px}.brand-mark{width:31px;height:31px;border-radius:10px;background:var(--green);display:grid;place-items:center;color:white;font-size:17px}.nav-label{padding:0 12px;color:#98a19b;text-transform:uppercase;font-size:10px;font-weight:700;letter-spacing:1.1px;margin:10px 0}.nav-item{border:0;background:transparent;width:100%;text-align:left;padding:11px 12px;border-radius:9px;display:flex;align-items:center;gap:12px;color:#68756e;margin:2px 0;cursor:pointer}.nav-item.active{color:var(--green);background:var(--soft);font-weight:650}.nav-icon{width:34px;height:34px;flex:0 0 34px;display:grid;place-items:center;border-radius:9px;background:#f0f3f0;color:#758078;font-size:16px;transition:background .18s ease,color .18s ease}.nav-item:hover .nav-icon,.nav-item.active .nav-icon{background:#d5ebe0;color:var(--green)}.side-bottom{margin-top:auto}.profile{display:flex;gap:10px;align-items:center;border-top:1px solid var(--line);padding:18px 8px 0}.avatar{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:#dfece4;color:var(--green);font-weight:700}.profile-name{font-weight:650;font-size:12px}.profile-sub{font-size:11px;color:var(--muted)}main{padding:27px clamp(22px,4.5vw,64px) 52px;min-width:0}.topbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:34px}.crumb{color:var(--muted);font-size:13px}.top-actions{display:flex;gap:10px;align-items:center}.icon-button{width:38px;height:38px;border-radius:10px;background:white;border:1px solid var(--line);cursor:pointer;position:relative}.dot{position:absolute;right:8px;top:8px;width:7px;height:7px;background:#e8a14e;border:1px solid white;border-radius:50%}.account-chip{font-size:11px;color:var(--amber);background:var(--amber-bg);border-radius:20px;padding:7px 11px;font-weight:650;letter-spacing:.1px}
+    .welcome{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:23px}.eyebrow{color:var(--green);font-weight:700;font-size:12px;margin-bottom:7px}.welcome h1{font-size:clamp(25px,3vw,32px);letter-spacing:-1.1px;margin:0;font-weight:680}.welcome p{color:var(--muted);margin:7px 0 0}.date-pill{white-space:nowrap;padding:7px 10px;border:1px solid var(--line);background:#fff;border-radius:9px;color:#526159;font-size:12px}.date-pill select{border:0;background:transparent;color:var(--ink);font:inherit;font-weight:600;max-width:210px;outline:none}
+    .grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:17px}.card{background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}.balance-card{grid-column:span 7;padding:22px 24px;min-height:215px;position:relative;overflow:hidden;background:linear-gradient(128deg,#fff 45%,#f1f8f3)}.balance-card:after{content:"";position:absolute;width:260px;height:260px;border:1px solid #dcebe1;border-radius:50%;right:-93px;top:-123px;box-shadow:0 0 0 27px #edf6ef,0 0 0 55px #f3f8f3}.card-head{display:flex;align-items:center;justify-content:space-between;position:relative;z-index:1}.card-label{font-size:12px;color:var(--muted);font-weight:550}.eye{border:0;background:transparent;color:#718078;cursor:pointer;font-size:15px}.balance-amount{font-size:38px;letter-spacing:-1.5px;font-weight:700;margin-top:20px;position:relative;z-index:1}.balance-currency{font-size:15px;letter-spacing:0;color:#728078;font-weight:550;margin-left:5px}.balance-change{margin-top:5px;color:var(--green);font-size:12px;position:relative;z-index:1}.balance-bottom{position:absolute;z-index:1;left:24px;right:24px;bottom:18px;display:flex;gap:8px;align-items:center;color:var(--muted);font-size:11px}.balance-bottom strong{color:var(--ink);font-weight:600}.balance-bottom .sep{color:#c3cac4}.actions{grid-column:span 5;padding:21px 22px;min-height:215px}.section-heading{font-size:14px;font-weight:680;margin:0}.section-note{font-size:11px;color:var(--muted);margin:4px 0 15px}.action-list{display:grid;grid-template-columns:1fr 1fr;gap:10px}.action-btn{border:1px solid var(--line);border-radius:10px;background:#fff;padding:12px;display:flex;align-items:center;gap:10px;text-align:left;cursor:pointer;transition:.15s}.action-btn:hover{border-color:#b8d5c3;background:#fbfefc;transform:translateY(-1px)}.action-icon{width:33px;height:33px;border-radius:9px;display:grid;place-items:center;color:var(--green);background:var(--soft);font-size:16px}.action-icon.out{color:#5374a4;background:#edf2fa}.action-icon.chat{color:#a15c16;background:#fff5e8}.action-btn strong{display:block;font-size:12px}.action-btn small{display:block;color:var(--muted);font-size:10px;margin-top:2px}
+    .rate-card{grid-column:span 4;padding:20px 21px}.rate-top{display:flex;justify-content:space-between;align-items:center}.live-dot{display:flex;gap:6px;align-items:center;font-size:10px;color:var(--green);font-weight:650}.live-dot i{width:6px;height:6px;border-radius:50%;background:#3da878}.rate-value{font-size:27px;font-weight:700;letter-spacing:-.8px;margin:19px 0 3px}.rate-caption{font-size:11px;color:var(--muted)}.rate-foot{border-top:1px solid var(--line);margin-top:17px;padding-top:12px;display:flex;justify-content:space-between;color:var(--muted);font-size:11px}.rate-foot strong{color:var(--ink);font-weight:600}.activity{grid-column:span 8;padding:20px 20px 4px}.activity-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.text-button{border:0;background:none;color:var(--green);font-size:11px;font-weight:650;cursor:pointer}.transaction{display:grid;grid-template-columns:minmax(150px,1.3fr) minmax(120px,1fr) minmax(90px,.7fr) auto;gap:12px;align-items:center;padding:13px 0;border-top:1px solid #f0f2ef}.tx-main{display:flex;align-items:center;gap:10px}.tx-icon{height:34px;width:34px;border-radius:10px;display:grid;place-items:center;background:#edf6f0;color:var(--green);font-size:15px}.tx-icon.send{background:#eff2f8;color:#5b7199}.tx-icon.alert{background:#fff3e3;color:#a15c16}.tx-name{font-size:12px;font-weight:640}.tx-date{font-size:10px;color:var(--muted);margin-top:2px}.tx-method{font-size:11px;color:#637168}.amount{text-align:right;font-size:12px;font-weight:650}.amount small{display:block;color:var(--muted);font-size:10px;font-weight:450;margin-top:2px}.status{justify-self:end;font-size:10px;font-weight:650;padding:5px 8px;border-radius:20px;background:#eaf5ef;color:var(--green);white-space:nowrap}.status.review{background:var(--amber-bg);color:var(--amber)}
+    .insight{grid-column:span 4;padding:20px;background:linear-gradient(145deg,#f1f7f2,#fff)}.insight-icon{width:34px;height:34px;border-radius:10px;background:#deeee3;color:var(--green);display:grid;place-items:center;font-size:17px}.insight h3{font-size:14px;margin:13px 0 5px}.insight p{font-size:11px;color:#66766e;margin:0;line-height:1.65}.insight strong{color:var(--ink)}.insight-foot{border-top:1px solid #e2ece4;margin-top:15px;padding-top:11px;color:var(--muted);font-size:10px}.backing-status{display:inline-flex;align-items:center;gap:7px;border-radius:20px;padding:7px 10px;font-size:11px;font-weight:650;margin:12px 0 6px}.backing-status:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}.backing-status.covered{color:#126b50;background:#e8f4ee}.backing-status.shortfall{color:#a7443f;background:#fff0ed}.backing-status.unavailable{color:#925b18;background:#fff5e8}.insight .backing-detail{font-size:11px;color:var(--muted);margin:2px 0 0;line-height:1.6}
+    .empty-state{border-top:1px solid #f0f2ef;padding:20px 0;color:var(--muted);font-size:12px;line-height:1.6}
+    dialog{border:1px solid var(--line);border-radius:16px;padding:24px;width:min(420px,calc(100% - 32px));box-shadow:0 25px 80px #10241a35;color:var(--ink)}dialog::backdrop{background:#10241a66;backdrop-filter:blur(3px)}.dialog-title{margin:0;font-size:19px;letter-spacing:-.4px}.dialog-copy{margin:7px 0 20px;color:var(--muted);font-size:12px;line-height:1.55}.field-label{display:block;font-size:12px;font-weight:650;margin-bottom:7px}.text-input{width:100%;border:1px solid var(--line);border-radius:9px;padding:11px 12px;font:inherit;outline:none}.text-input:focus{border-color:#65a287;box-shadow:0 0 0 3px #126b5018}.dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}.dialog-button{padding:9px 13px;border-radius:9px;border:1px solid var(--line);background:#fff;cursor:pointer;font-size:12px;font-weight:650}.dialog-button.primary{background:var(--green);border-color:var(--green);color:white}.dialog-button:disabled{opacity:.6;cursor:wait}.setup-note{font-size:10px;color:var(--muted);margin-top:12px}
+    .toast{position:fixed;bottom:22px;left:50%;transform:translate(-50%,20px);background:#173b2d;color:white;padding:12px 16px;border-radius:10px;box-shadow:0 10px 35px #152c2240;font-size:12px;opacity:0;pointer-events:none;transition:.22s;z-index:5}.toast.show{opacity:1;transform:translate(-50%,0)}.mobile-menu{display:inline-grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:9px;background:#fff;cursor:pointer;margin-right:10px}.sidebar-toggle{color:var(--muted)}.brand-word{transition:opacity .15s}.nav-item{text-decoration:none}.nav-item:hover{background:#f1f5f2;color:var(--green)}.side-bottom .nav-label{margin-top:0}.shell.sidebar-collapsed{grid-template-columns:76px minmax(0,1fr)}.sidebar-collapsed aside{padding-left:11px;padding-right:11px}.shell aside{transition:padding .24s ease}.nav-item{transition:color .18s ease,background .18s ease,padding .24s ease,gap .24s ease}.nav-icon svg{display:block;width:18px;height:18px}.sidebar-collapsed .brand{padding-left:10px;padding-right:10px;justify-content:center}.sidebar-collapsed .brand-word,.sidebar-collapsed .nav-item .nav-text,.sidebar-collapsed .profile-copy{opacity:0;visibility:hidden;max-width:0;overflow:hidden;transition:opacity .18s ease,max-width .24s ease}.sidebar-collapsed .nav-label{opacity:0;visibility:hidden;max-height:0;margin:0;overflow:hidden;transition:opacity .18s ease,max-height .24s ease}.sidebar-collapsed .nav-item{justify-content:center;padding-left:8px;padding-right:8px}.sidebar-collapsed .nav-icon{width:auto}.sidebar-collapsed .profile{justify-content:center;padding-left:0;padding-right:0}.sidebar-collapsed .avatar{flex:0 0 34px}
+    @media(max-width:1000px){.shell{grid-template-columns:205px minmax(0,1fr)}main{padding-left:28px;padding-right:28px}.balance-card{grid-column:span 7}.actions{grid-column:span 5}.rate-card{grid-column:span 5}.activity{grid-column:span 7}.insight{grid-column:span 5}.transaction{grid-template-columns:minmax(130px,1.3fr) minmax(80px,.8fr) auto}.tx-method{display:none}}
+    @media(max-width:700px){.shell{display:block}.shell aside{display:flex;position:fixed;z-index:10;left:0;top:0;bottom:0;width:265px;transform:translateX(-105%);visibility:hidden;box-shadow:15px 0 40px #18272122;transition:transform .24s ease,visibility .24s}.shell.mobile-open aside{transform:translateX(0);visibility:visible}.shell:after{content:"";position:fixed;inset:0;background:#172a2555;z-index:9;opacity:0;visibility:hidden;transition:opacity .2s ease,visibility .2s}.shell.mobile-open:after{opacity:1;visibility:visible}.sidebar-collapsed aside{padding:26px 16px}.sidebar-collapsed .brand-word,.sidebar-collapsed .nav-item .nav-text,.sidebar-collapsed .profile-copy{opacity:1;visibility:visible;max-width:220px}.sidebar-collapsed .nav-label{opacity:1;visibility:visible;max-height:30px;margin:10px 0}.sidebar-collapsed .brand{justify-content:flex-start}.sidebar-collapsed .nav-item{justify-content:flex-start;padding:11px 12px}.sidebar-collapsed .profile{justify-content:flex-start;padding:18px 8px 0}main{padding:18px 16px 38px}.topbar{margin-bottom:25px}.crumb-wrap{display:flex;align-items:center}.welcome{align-items:flex-start;flex-direction:column;margin-bottom:18px}.welcome h1{font-size:26px}.grid{gap:12px}.balance-card,.actions,.rate-card,.activity,.insight{grid-column:1/-1}.balance-card{min-height:204px}.actions{min-height:0}.rate-card{padding:17px 19px}.rate-value{margin-top:12px}.activity{padding:18px 15px 3px}.transaction{grid-template-columns:minmax(115px,1fr) auto auto;gap:8px}.tx-icon{width:31px;height:31px}.amount{font-size:11px}.status{font-size:9px;padding:4px 7px}.tx-date{font-size:9px}.insight{padding:18px}.account-chip{font-size:10px;padding:6px 8px}.icon-button{width:35px;height:35px}}
+    @media(max-width:370px){.balance-amount{font-size:32px}.action-list{gap:7px}.action-btn{padding:9px 7px;gap:7px}.action-icon{width:29px;height:29px}.transaction{grid-template-columns:minmax(100px,1fr) auto}.transaction .status{display:none}}
+  </style>
+</head>
+<body>
+  <div class="shell" data-page="overview">
+    <aside aria-label="Main navigation">
+      <div class="brand"><span class="brand-mark">P</span><span class="brand-word">Paylo</span></div>
+      <div class="nav-label">ACCOUNT</div>
+      <a class="nav-item active" href="#overview"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span><span class="nav-text">Overview</span></a>
+      <a class="nav-item" href="#transactions"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h15m0 0-3-3m3 3-3 3M20 16H5m0 0 3 3m-3-3 3-3"/></svg></span><span class="nav-text">Transactions</span></a>
+      <a class="nav-item" href="#wallet"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9h18m-5 5h2"/></svg></span><span class="nav-text">Wallet</span></a>
+      <a class="nav-item" href="#exchange-rate"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h15m0 0-3-3m3 3-3 3M20 16H5m0 0 3 3m-3-3 3-3"/></svg></span><span class="nav-text">Exchange rate</span></a>
+      <div class="side-bottom"><div class="profile"><div class="avatar" id="profileAvatar">P</div><div class="profile-copy"><div class="profile-name">Paylo account</div><div class="profile-sub">Account holder</div></div></div></div>
+    </aside>
+    <main>
+      <header class="topbar">
+        <div class="crumb-wrap"><button class="mobile-menu sidebar-toggle" id="sidebarToggle" aria-label="Toggle navigation" title="Toggle navigation">☰</button><span class="crumb">Workspace&nbsp; / &nbsp;<strong style="color:#263930;font-weight:600">Overview</strong></span></div>
+        <div class="top-actions"><span class="account-chip" id="dataSource">PAYLO ACCOUNT</span><button class="text-button" id="signOut">Sign out</button></div>
+      </header>
+      <section class="welcome"><div><div class="eyebrow">ACCOUNT OVERVIEW</div><h1 id="greeting">Your Paylo wallet <span aria-hidden="true">✳</span></h1><p id="pageDescription">Track your balance and recent account activity.</p></div><div class="date-pill" id="accountNumber">Loading account…</div></section>
+      <section class="grid" aria-label="Account overview">
+        <article class="card balance-card" data-user-views="overview wallet">
+          <div class="card-head"><span class="card-label">Paylo balance</span><button class="eye" id="toggleBalance" aria-label="Hide balance">◉</button></div>
+          <div class="balance-amount" id="balance">—<span class="balance-currency">USD</span></div>
+          <div class="balance-change" id="accountStatus" style="color:var(--muted)">Loading your balance…</div>
+          <div class="balance-bottom"><span>Internal USD credit · USDC equivalent</span><span class="sep">•</span><strong>Paylo account balance</strong></div>
+        </article>
+        <article class="card actions" data-user-views="overview wallet">
+          <h2 class="section-heading">Quick actions</h2><p class="section-note">Move money or get help from Paylo.</p>
+          <div class="action-list">
+  <button class="action-btn" id="openDeposit"><span class="action-icon">+</span><span><strong>Add money</strong><small>Request a TZS deposit</small></span></button>
+  <button class="action-btn" data-message="Your Paylo account number appears at the top of this page. Your balance is held in your Paylo account."><span class="action-icon out">&#9673;</span><span><strong>Account details</strong><small>View your account number</small></span></button>
+</div></article>
+        <article class="card rate-card" id="exchange-rate" data-user-views="overview exchange-rate">
+  <div class="rate-top"><h2 class="section-heading">Clear rates, before you confirm</h2><span class="live-dot"><i></i> PAYLO</span></div>
+  <div class="rate-value">Know your conversion</div>
+  <div class="rate-caption">Your rate, fees and estimated USD credit are shown before a deposit is confirmed.</div>
+  <div class="rate-foot"><span>Payment confirmation</span><strong>Always required</strong></div>
+</article>
+        <article class="card activity" id="activity" data-user-views="overview transactions">
+          <div class="activity-head"><div><h2 class="section-heading">Recent activity</h2><p class="section-note" style="margin-bottom:0">Your latest account transactions</p></div></div>
+          <div id="transactions"><div class="empty-state">Loading transactions…</div></div>
+        </article>
+      </section>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <dialog class="deposit-dialog" id="depositDialog" aria-labelledby="depositTitle">
+    <form id="depositForm">
+      <div class="deposit-dialog-head"><div><div class="eyebrow">ADD MONEY</div><h2 id="depositTitle">Request a deposit</h2></div><button class="deposit-close" type="button" id="closeDeposit" aria-label="Close">×</button></div>
+      <p class="deposit-copy">Choose the TZS amount. Review the fee, rate and estimated USD credit before requesting a mobile-money prompt.</p>
+      <label class="deposit-label" for="depositAmount">Amount in TZS</label><div class="deposit-input-wrap"><span>TZS</span><input id="depositAmount" name="amountTzs" type="number" inputmode="numeric" min="500" max="2000000" step="1" required placeholder="10,000"></div>
+      <small class="deposit-hint">Minimum TZS 500 · Maximum TZS 2,000,000</small>
+      <button class="deposit-primary" id="getDepositQuote" type="submit">Show deposit quote</button>
+    </form>
+    <section class="quote-panel" id="quotePanel" hidden aria-live="polite">
+      <h3>Review your deposit</h3>
+      <div class="quote-row"><span>You will pay</span><strong id="quoteAmount"></strong></div>
+      <div class="quote-row"><span>Paylo fee</span><strong id="quoteFee"></strong></div>
+      <div class="quote-row"><span>Agreed rate</span><strong id="quoteRate"></strong></div>
+      <div class="quote-row quote-total"><span>Estimated USD credit</span><strong id="quoteUsd"></strong></div>
+      <p class="quote-footnote" id="quoteFootnote">The final credit is calculated from Snippe's confirmed net settlement. No balance is credited until a verified payment confirmation arrives.</p>
+      <p class="quote-feedback" id="quoteFeedback" role="status" aria-live="polite"></p>
+      <div class="deposit-dialog-actions"><button class="deposit-secondary" id="editDeposit" type="button">Change amount</button><button class="deposit-primary" id="confirmDeposit" type="button" disabled>Confirm and request payment</button></div>
+    </section>
+  </dialog>
+
+  <script>
+    const usd = value => '$' + (Number(BigInt(value) / 10000n) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    let currentUserPage = 'overview'; let accountFirstName = '';
+    function renderCustomerPage(page, writeHash = true) {
+      const validPages = ['overview', 'transactions', 'wallet', 'exchange-rate'];
+      currentUserPage = validPages.includes(page) ? page : 'overview';
+      const shell = document.querySelector('.shell'); shell.dataset.page = currentUserPage;
+      document.querySelectorAll('.nav-item').forEach(link => {
+        const active = link.hash === '#' + currentUserPage; link.classList.toggle('active', active);
+        if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+      });
+      const hour = new Date().getHours(); const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+      const titles = { overview: accountFirstName ? greeting + ', ' + accountFirstName : 'Your Paylo wallet', transactions: 'Transactions', wallet: 'Wallet', 'exchange-rate': 'Exchange rate' };
+      const descriptions = { overview: 'Track your balance and recent account activity.', transactions: 'Review deposits and other activity on your Paylo account.', wallet: 'View your Paylo balance and add money to your account.', 'exchange-rate': 'Review the conversion information shown before you confirm a deposit.' };
+      document.getElementById('greeting').textContent = titles[currentUserPage];
+      document.getElementById('pageDescription').textContent = descriptions[currentUserPage];
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (writeHash) history.replaceState(null, '', '#' + currentUserPage);
+    }
+    const tzs = value => Number(BigInt(value)).toLocaleString('en-US') + ' TZS';
+    const safeText = value => String(value).replace(/[&<>"']/g, character => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[character]);
+    async function loadDashboard() {
+      const source = document.getElementById('dataSource');
+      try {
+        const response = await fetch('/api/dashboard');
+        const data = await response.json();
+        if (response.status === 401) { window.location.assign('/login'); return; }
+        if (!response.ok) throw new Error(data.error || 'Account data unavailable.');
+        source.textContent = 'PAYLO ACCOUNT';
+        document.getElementById('balance').dataset.value = data.usdMicroBalance;
+        document.getElementById('balance').dataset.hidden = 'false';
+        document.getElementById('balance').innerHTML = safeText(usd(data.usdMicroBalance)) + '<span class="balance-currency">USD</span>';
+        document.getElementById('accountStatus').textContent = 'Internal Paylo USD credit · USDC equivalent';
+        const backing = data.treasuryBacking || { status: 'UNAVAILABLE', usdcBalance: null, availableUsdcMicro: null, error: null };
+        const backingStatus = document.getElementById('customerBackingStatus');
+        const backingLabels = { BACKED: 'Treasury covers current customer credits', SHORTFALL: 'Treasury is below current customer credits', UNAVAILABLE: 'Treasury status unavailable' };
+        backingStatus.className = 'backing-status ' + (backing.status === 'BACKED' ? 'covered' : backing.status === 'SHORTFALL' ? 'shortfall' : 'unavailable');
+        backingStatus.textContent = backingLabels[backing.status] || backingLabels.UNAVAILABLE;
+        const backingDetail = document.getElementById('customerBackingDetail');
+        backingDetail.textContent = backing.usdcBalance !== null && backing.availableUsdcMicro !== null
+          ? backing.usdcBalance + ' USDC on Stellar testnet · ' + usd(backing.availableUsdcMicro) + ' available after customer credits. No individual transfer is sent.'
+          : (backing.error || 'The shared Stellar testnet treasury could not be checked. Paylo USD remains an internal account credit.');
+        document.getElementById('accountNumber').textContent = data.account.accountNumber ? 'Account ' + data.account.accountNumber : 'Paylo account';
+        document.querySelector('.profile-name').textContent = data.account.displayName;
+        document.querySelector('.profile-sub').textContent = data.account.accountNumber || 'Account holder';
+        document.getElementById('profileAvatar').textContent = data.account.displayName.trim().split(/\\s+/).map(name => name[0]).slice(0, 2).join('').toUpperCase();
+        accountFirstName = data.account.displayName.trim().split(/\s+/)[0];
+        renderCustomerPage(currentUserPage, false);
+        const list = document.getElementById('transactions');
+        if (data.recentTransactions.length === 0) { list.innerHTML = '<div class="empty-state">No transactions for your account yet.</div>'; return; }
+        list.innerHTML = data.recentTransactions.map(tx => {
+          const deposit = tx.kind === 'DEPOSIT';
+          const completed = tx.status === 'COMPLETED';
+          const failed = ['FAILED', 'EXPIRED', 'FAILED_REFUNDED'].includes(tx.status);
+          const statusLabels = { COLLECTION_PENDING: 'Awaiting payment', COMPLETED: 'Credited', FAILED: 'Failed', EXPIRED: 'Expired', FAILED_REFUNDED: 'Refunded' };
+          const status = safeText(statusLabels[tx.status] || tx.status.replaceAll('_', ' ').toLowerCase().replace(/\\b\\w/g, letter => letter.toUpperCase()));
+          const date = new Date(tx.createdAt).toLocaleString();
+          const amount = deposit ? (completed ? '+' + usd(tx.usdMicro) : failed ? 'Not credited' : 'Pending') : '−' + usd(tx.usdMicro);
+          const statusClass = completed ? '' : failed ? ' failed' : ' pending';
+          return '<div class="transaction"><div class="tx-main"><span class="tx-icon ' + (deposit ? '' : 'send') + '">' + (deposit ? '↓' : '↗') + '</span><span><span class="tx-name">' + (deposit ? completed ? 'Money added' : 'Deposit request' : 'Send / cash out') + '</span><span class="tx-date">' + safeText(date) + '</span></span></div><span class="tx-method">' + safeText(tx.kind) + '</span><span class="amount">' + amount + '<small>' + tzs(tx.tzsAmount) + '</small></span><span class="status' + statusClass + '">' + status + '</span></div>';
+        }).join('');
+      } catch (error) {
+        source.textContent = 'DATA UNAVAILABLE';
+        document.getElementById('accountStatus').textContent = error.message;
+        document.getElementById('transactions').innerHTML = '<div class="empty-state">Could not load your account. ' + safeText(error.message) + '</div>';
+      }
+    }
+    loadDashboard();
+    window.setInterval(loadDashboard, 10000);
+    const toast = document.getElementById('toast'); let toastTimer;
+    const depositDialog = document.getElementById('depositDialog');
+    let activeQuote = null;
+    const depositFeedback = document.getElementById('quoteFeedback');
+    document.getElementById('openDeposit').addEventListener('click', () => {
+      activeQuote = null;
+      document.getElementById('quotePanel').hidden = true;
+      document.getElementById('depositAmount').value = '';
+      document.getElementById('confirmDeposit').disabled = true;
+      depositFeedback.textContent = '';
+      depositDialog.showModal();
+    });
+    document.getElementById('closeDeposit').addEventListener('click', () => depositDialog.close());
+    document.getElementById('editDeposit').addEventListener('click', () => {
+      activeQuote = null;
+      document.getElementById('quotePanel').hidden = true;
+      document.getElementById('confirmDeposit').disabled = true;
+      depositFeedback.textContent = '';
+      document.getElementById('depositAmount').focus();
+    });
+    document.getElementById('depositForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = document.getElementById('getDepositQuote');
+      button.disabled = true; button.textContent = 'Preparing quote…'; depositFeedback.textContent = '';
+      try {
+        const response = await fetch('/api/deposits/quote', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ amountTzs: Number(document.getElementById('depositAmount').value) }) });
+        const quote = await response.json();
+        if (!response.ok) throw new Error(quote.error || 'Could not prepare a deposit quote.');
+        activeQuote = quote;
+        document.getElementById('quoteAmount').textContent = tzs(quote.amountTzs);
+        document.getElementById('quoteFee').textContent = tzs(quote.feeTzs);
+        const rate = Number(quote.rateTzsPerUsd).toLocaleString('en-US');
+        document.getElementById('quoteRate').textContent = '1 USD = ' + rate + ' TZS' + (quote.spreadBps ? ' · includes Paylo spread' : '');
+        document.getElementById('quoteUsd').textContent = usd(quote.usdMicro);
+        const expiry = new Date(quote.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        document.getElementById('quoteFootnote').textContent = 'Quote expires at ' + expiry + '. Final USD credit uses Snippe’s confirmed net settlement. Nothing is credited until payment is verified.';
+        document.getElementById('quotePanel').hidden = false;
+        document.getElementById('confirmDeposit').disabled = !quote.canConfirm;
+        if (!quote.canConfirm) depositFeedback.textContent = 'Deposits are not enabled yet. Paylo’s Snippe test setup is incomplete.';
+      } catch (error) { depositFeedback.textContent = error.message; }
+      finally { button.disabled = false; button.textContent = 'Show deposit quote'; }
+    });
+    document.getElementById('confirmDeposit').addEventListener('click', async event => {
+      if (!activeQuote) return;
+      const button = event.currentTarget; button.disabled = true; button.textContent = 'Requesting payment…'; depositFeedback.textContent = '';
+      try {
+        const response = await fetch('/api/deposits/confirm', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ quoteId: activeQuote.quoteId }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not start the payment request.');
+        depositFeedback.textContent = result.message + ' Reference: ' + result.reference + '.';
+        document.getElementById('quoteFootnote').textContent = 'Your deposit is awaiting payment. Paylo will update your USD balance after Snippe confirms the collection.';
+        loadDashboard();
+      } catch (error) { depositFeedback.textContent = error.message; button.disabled = false; }
+      finally { button.textContent = 'Confirm and request payment'; }
+    });
+    document.getElementById('sidebarToggle').addEventListener('click', () => {
+      const shell = document.querySelector('.shell');
+      if (window.matchMedia('(max-width: 700px)').matches) shell.classList.toggle('mobile-open');
+      else { shell.classList.toggle('sidebar-collapsed'); localStorage.setItem('payloSidebarCollapsed', String(shell.classList.contains('sidebar-collapsed'))); }
+    });
+    if (localStorage.getItem('payloSidebarCollapsed') === 'true') document.querySelector('.shell').classList.add('sidebar-collapsed');
+    document.querySelectorAll('.nav-item').forEach(link => link.addEventListener('click', event => { event.preventDefault(); document.querySelector('.shell').classList.remove('mobile-open'); renderCustomerPage(link.hash.slice(1)); })); renderCustomerPage(location.hash.slice(1), false);
+    document.querySelector('.shell').addEventListener('click', event => { if (event.target === event.currentTarget && window.matchMedia('(max-width: 700px)').matches) event.currentTarget.classList.remove('mobile-open'); });
+
+    document.getElementById('signOut').addEventListener('click', async () => {
+      await fetch('/api/logout', { method: 'POST' }); window.location.assign('/login');
+    });
+    const welcome = sessionStorage.getItem('payloWelcome');
+    if (welcome) {
+      try {
+        const account = JSON.parse(welcome);
+        toast.textContent = 'Welcome to Paylo, ' + account.displayName + '. Your account number is ' + account.accountNumber + '.';
+        toast.classList.add('show');
+        setTimeout(() => toast.classList.remove('show'), 5000);
+      } finally { sessionStorage.removeItem('payloWelcome'); }
+    }
+    document.querySelectorAll('[data-message]').forEach(button => button.addEventListener('click', () => {
+      toast.textContent = button.dataset.message; toast.classList.add('show'); clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
+    }));
+    document.getElementById('toggleBalance').addEventListener('click', event => {
+      const balance = document.getElementById('balance'); const hidden = balance.dataset.hidden === 'true';
+      balance.innerHTML = hidden ? safeText(usd(balance.dataset.value || '0')) + '<span class="balance-currency">USD</span>' : '••••••<span class="balance-currency">USD</span>';
+      balance.dataset.hidden = String(!hidden); event.currentTarget.setAttribute('aria-label', hidden ? 'Hide balance' : 'Show balance');
+    });
+  </script>
+</body>
+</html>`;
+
+if (process.env.NODE_ENV !== "test") {
+  app.listen({ host: env.HOST, port: env.PORT }).catch((error: unknown) => {
+    app.log.error(error);
+    process.exit(1);
+  });
+}
