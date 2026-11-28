@@ -70,6 +70,15 @@ function validateIdempotencyKey(key: string): void {
   if (!/^[A-Za-z0-9_-]{1,30}$/.test(key)) throw new RangeError("Idempotency key must be 1–30 safe characters");
 }
 
+function validateWebhookUrl(value: string): void {
+  let url: URL;
+  try { url = new URL(value); }
+  catch { throw new RangeError("Snippe webhook URL must be a valid HTTPS URL"); }
+  if (url.protocol !== "https:" || value.length > 500) {
+    throw new RangeError("Snippe webhook URL must use HTTPS and be no longer than 500 characters");
+  }
+}
+
 function providerPhone(phone: string): string {
   const digits = phone.replace(/\D/g, "").replace(/^0/, "255");
   if (!/^255[67]\d{8}$/.test(digits)) throw new RangeError("Use a valid Tanzania mobile number");
@@ -106,6 +115,7 @@ export class SnippeClient {
   async createCollection(input: CollectionRequest): Promise<z.infer<typeof paymentResponseSchema>["data"]> {
     validateAmount(input.amountTzs, 500);
     validateIdempotencyKey(input.idempotencyKey);
+    validateWebhookUrl(input.webhookUrl);
     const response = await this.request("/v1/payments", paymentResponseSchema, {
       method: "POST",
       headers: { "idempotency-key": input.idempotencyKey },
@@ -135,6 +145,7 @@ export class SnippeClient {
   async createPayout(input: PayoutRequest): Promise<z.infer<typeof payoutResponseSchema>["data"]> {
     validateAmount(input.amountTzs, 5_000);
     validateIdempotencyKey(input.idempotencyKey);
+    validateWebhookUrl(input.webhookUrl);
     const [fee, balance] = await Promise.all([this.getPayoutFee(input.amountTzs), this.getBalance()]);
     if (fee.totalTzs > balance.availableTzs) throw new RangeError("Snippe balance is insufficient for payout plus fee");
     const response = await this.request("/v1/payouts/send", payoutResponseSchema, {

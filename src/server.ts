@@ -25,8 +25,34 @@ import { hashPassword, verifyPassword } from "./modules/auth/password.js";
 import { z } from "zod";
 import { landingHtml } from "./pages/landing.js";
 import { authLogo, authStyles } from "./pages/auth-styles.js";
+import { adminDashboardStyles, adminLoginStyles, tandpayAdminMark } from "./pages/admin-styles.js";
 
-export const app = Fastify({ logger: { level: env.LOG_LEVEL, redact: ["req.headers.authorization", "req.headers.cookie", "req.url"] } });
+const loggerOptions = {
+  level: env.LOG_LEVEL,
+  redact: ["req.headers.authorization", "req.headers.cookie"],
+  serializers: {
+    req(request: { method?: string; url?: string; headers?: { host?: string }; remoteAddress?: string }) {
+      return {
+        method: request.method,
+        path: request.url?.split("?", 1)[0],
+        host: request.headers?.host,
+        remoteAddress: request.remoteAddress,
+      };
+    },
+  },
+  ...(env.NODE_ENV === "development" ? {
+    transport: {
+      target: "pino-pretty",
+      options: {
+        colorize: true,
+        translateTime: "SYS:HH:MM:ss.l",
+        ignore: "pid,hostname",
+      },
+    },
+  } : {}),
+};
+
+export const app = Fastify({ logger: loggerOptions });
 
 declare module "fastify" {
   interface FastifyRequest { rawBody: string | null }
@@ -219,6 +245,12 @@ app.post("/webhooks/snippe", async (request, reply) => {
     if (typeof request.rawBody !== "string") throw new Error("Missing raw request body");
     const timestamp = request.headers["x-webhook-timestamp"];
     const signature = request.headers["x-webhook-signature"];
+    request.log.info({
+      event: "snippe.webhook.received",
+      bodyBytes: Buffer.byteLength(request.rawBody),
+      hasTimestamp: Boolean(timestamp),
+      hasSignature: Boolean(signature),
+    }, "Snippe webhook received");
     const result = await processSnippeWebhook(prisma, {
       rawBody: request.rawBody,
       timestamp: Array.isArray(timestamp) ? timestamp[0] : timestamp,
@@ -227,14 +259,28 @@ app.post("/webhooks/snippe", async (request, reply) => {
       demoFeeTzs: env.DEMO_FEE_TZS,
       settleDeposit: async (id) => {
         if (!stellarSettlementConfigReady()) throw new Error("TANDUSD settlement is not configured.");
+        request.log.info({ event: "stellar.settlement.started", transactionId: id }, "Stellar settlement started");
         await settleTandUsdDeposit(prisma, id, {
           treasurySecret: env.STELLAR_TREASURY_SECRET!,
           issuerPublicKey: env.STELLAR_TANDUSD_ISSUER_PUBLIC_KEY!,
           encryptionKey: env.STELLAR_WALLET_ENCRYPTION_KEY!,
         });
+        request.log.info({ event: "stellar.settlement.completed", transactionId: id }, "Stellar settlement completed");
       },
     });
-    if (!result.duplicate) app.log.info({ type: result.event.type, outcome: result.outcome }, "Processed Snippe webhook");
+    request.log.info({
+      event: "snippe.webhook.processed",
+      webhookEventId: result.event.id,
+      providerEvent: result.event.type,
+      providerReference: result.event.data.reference,
+      amountTzs: result.event.data.amount?.value,
+      currency: result.event.data.amount?.currency,
+      settlementGrossTzs: result.event.data.settlement?.gross?.value,
+      settlementFeeTzs: result.event.data.settlement?.fees?.value,
+      settlementNetTzs: result.event.data.settlement?.net?.value,
+      outcome: result.outcome,
+      duplicate: result.duplicate,
+    }, "Snippe webhook processed");
     if (!result.duplicate && result.outcome === "settled" && result.event.type === "payment.completed" &&
         env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_GRAPH_API_VERSION) {
       try {
@@ -254,14 +300,17 @@ app.post("/webhooks/snippe", async (request, reply) => {
           }
         }
       } catch (error) {
-        app.log.warn({ err: error }, "Could not send Snippe deposit completion message");
+        request.log.warn({ event: "snippe.notification.failed", err: error }, "Could not send Snippe deposit completion message");
       }
     }
     return reply.code(200).send({ received: true, duplicate: result.duplicate, outcome: result.outcome });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     const invalid = error instanceof SyntaxError || (error instanceof Error && error.name === "ZodError") || /webhook|signature|timestamp|callback/i.test(message);
-    app.log[invalid ? "warn" : "error"]({ err: error }, invalid ? "Rejected Snippe webhook" : "Snippe webhook processing failed; retry is safe");
+    request.log[invalid ? "warn" : "error"]({
+      event: invalid ? "snippe.webhook.rejected" : "snippe.webhook.failed",
+      err: error,
+    }, invalid ? "Rejected Snippe webhook" : "Snippe webhook processing failed; retry is safe");
     return reply.code(invalid ? 400 : 503).send({ error: invalid ? "Invalid Snippe webhook." : "Webhook processing failed; please retry." });
   }
 });
@@ -386,6 +435,12 @@ app.post("/api/deposits/confirm", async (request, reply) => {
     if (!user?.phoneE164) throw new Error("Your account needs a mobile number before it can request a collection.");
     const [firstName = "TandPay", ...lastNames] = user.displayName.trim().split(/\s+/);
     const snippe = new SnippeClient({ apiKey: env.SNIPPE_API_KEY!, baseUrl: env.SNIPPE_BASE_URL });
+    request.log.info({
+      event: "snippe.collection.requested",
+      transactionId: transaction.id,
+      amountTzs: intent.amountTzs,
+      callbackHost: new URL(env.SNIPPE_WEBHOOK_URL!).host,
+    }, "Requesting Snippe mobile-money collection");
     const collection = await snippe.createCollection({
       amountTzs: intent.amountTzs!, phoneNumber: user.phoneE164,
       firstName, lastName: lastNames.join(" ") || "Customer", email: `tandpay-${user.id}@example.test`,
@@ -394,6 +449,13 @@ app.post("/api/deposits/confirm", async (request, reply) => {
     await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: {
       providerReference: collection.reference, providerStatus: collection.status, providerUpdatedAt: new Date(),
     } });
+    request.log.info({
+      event: "snippe.collection.accepted",
+      transactionId: transaction.id,
+      providerReference: collection.reference,
+      providerStatus: collection.status,
+      amountTzs: intent.amountTzs,
+    }, "Snippe collection accepted");
     const maskedPhone = `••••••${user.phoneE164.slice(-3)}`;
     return reply.code(201).send({
       transactionId: transaction.id, reference: collection.reference, status: "COLLECTION_PENDING", provider: "Snippe",
@@ -406,7 +468,12 @@ app.post("/api/deposits/confirm", async (request, reply) => {
       ? `collection_request_failed_http_${snippeFailure.status}${snippeFailure.providerCode ? `_${snippeFailure.providerCode}` : ""}`
       : "collection_request_failed";
     await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: { status: "FAILED", providerStatus: storedProviderStatus } });
-    app.log.error({ err: error, transactionId: transaction.id }, "Snippe collection request failed from dashboard");
+    request.log.error({
+      event: "snippe.collection.failed",
+      err: error,
+      transactionId: transaction.id,
+      providerStatus: storedProviderStatus,
+    }, "Snippe collection request failed from dashboard");
     const message = error instanceof Error && error.message.startsWith("Your account")
       ? error.message
       : snippeFailure
@@ -829,7 +896,7 @@ app.get("/login", async (_request, reply) => {
 
 app.get("/admin/login", async (request, reply) => {
   if (await getAdminSession(request)) return reply.redirect("/admin");
-  return reply.type("text/html; charset=utf-8").send(adminLoginHtml);
+  return reply.type("text/html; charset=utf-8").send(styledAdminLoginHtml);
 });
 
 app.get("/admin", async (request, reply) => {
@@ -918,7 +985,11 @@ const loginHtml = `<!doctype html>
 
 const adminLoginHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TandPay Console | Sign in</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%234659c8'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='43' font-weight='700' text-anchor='middle' fill='white'%3ET%3C/text%3E%3C/svg%3E"><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f2f4f8;color:#172033;font:14px/1.5 system-ui,sans-serif;padding:20px}.card{width:min(100%,410px);background:white;border:1px solid #e1e7e2;border-radius:15px;padding:30px}.brand{color:#4659c8;font-weight:750;font-size:20px;margin-bottom:28px}.badge{font-size:10px;color:#8a561d;background:#e8ecff;color:#4053bd;border-radius:20px;padding:5px 8px;margin-left:8px}h1{font-size:24px;margin:0}.sub{font-size:13px;color:#728078;margin:5px 0 22px}label{display:block;font-size:12px;font-weight:650;margin:15px 0 6px}input{width:100%;height:44px;padding:0 11px;border:1px solid #dce4dd;border-radius:8px;font:inherit;box-sizing:border-box}button{width:100%;height:44px;margin-top:18px;background:#4659c8;color:#fff;border:0;border-radius:8px;font-weight:700;font-size:14px;cursor:pointer}.error{min-height:22px;color:#b44646;font-size:12px;margin-top:8px}</style></head><body><main class="card"><div class="brand">TandPay Console <span class="badge">OPERATOR ACCESS</span></div><h1>Sign in to Console</h1><p class="sub">Separate credentials for TandPay operators.</p><form id="form"><label for="username">Admin username</label><input id="username" autocomplete="username" required><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required><button id="submit">Sign in</button><div id="error" class="error" role="alert"></div></form></main><script>document.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const b=document.getElementById('submit'),err=document.getElementById('error');b.disabled=true;b.textContent='Signing in…';err.textContent='';try{const r=await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:document.getElementById('username').value,password:document.getElementById('password').value})});const d=await r.json();if(!r.ok)throw new Error(d.error||'Sign in failed.');location.assign('/admin')}catch(x){err.textContent=x.message;b.disabled=false;b.textContent='Sign in'}});</script></body></html>`;
 
-let adminDashboardHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f2f4f8"><meta name="description" content="TandPay operations dashboard for account, payment and treasury activity."><title>TandPay Console</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%234659c8'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='43' font-weight='700' text-anchor='middle' fill='white'%3ET%3C/text%3E%3C/svg%3E"><style>
+const styledAdminLoginHtml = adminLoginHtml
+  .replace("</head>", `${adminLoginStyles}</head>`)
+  .replace('<div class="brand">TandPay Console ', `<div class="brand">${tandpayAdminMark}<span>TandPay Console</span> `);
+
+let adminDashboardHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#f5f5f5"><meta name="description" content="TandPay operations dashboard for account, payment and treasury activity."><title>TandPay Console</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect width='256' height='256' fill='%230b0d0c'/%3E%3Cpath transform='translate(40 40) scale(.6875)' d='M128.005 191.173C128.448 156.208 156.93 128 192 128V64h-64c0 35.346-28.654 64-64 64v64h64zM192 256H64c-35.346 0-64-28.654-64-64V64h64V0h128c35.346 0 64 28.654 64 64v128h-64z' fill='%23b9b1e6'/%3E%3C/svg%3E"><style>
 :root{--ink:#182721;--muted:#748078;--line:#e3e9e4;--green:#126b50;--bg:#f4f6f4;--amber:#925b18;--red:#a7443f}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 system-ui,sans-serif}.wrap{max-width:1500px;margin:auto;padding:26px}.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px}.brand{font-size:21px;font-weight:750}.badge{font-size:10px;background:#fff2df;color:var(--amber);padding:5px 8px;border-radius:18px;margin-left:7px}button{font:inherit;cursor:pointer}.btn{border:1px solid var(--line);background:#fff;padding:8px 12px;border-radius:8px}.title{margin:0;font-size:24px}.intro{margin:5px 0 20px;color:var(--muted)}.metrics{display:grid;grid-template-columns:repeat(6,minmax(130px,1fr));gap:12px;margin:18px 0}.metric,.panel{background:#fff;border:1px solid var(--line);border-radius:12px}.metric{padding:15px}.metric span{display:block;color:var(--muted);font-size:11px}.metric strong{display:block;margin-top:7px;font-size:22px;letter-spacing:-.4px}.panel{padding:16px;margin:14px 0}.panel h2{font-size:15px;margin:0 0 12px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:left;border-top:1px solid #edf0ed;padding:9px 8px;font-size:11px;vertical-align:top}th{color:var(--muted);font-weight:650}td small{display:block;color:var(--muted);font-size:10px;margin-top:2px}.status{font-weight:700}.failed,.unprocessed{color:var(--red)}.pending{color:var(--amber)}.ok{color:var(--green)}.empty{color:var(--muted);padding:16px 0}.error{color:var(--red);padding:10px 0}@media(max-width:1050px){.metrics{grid-template-columns:repeat(3,1fr)}}@media(max-width:620px){.wrap{padding:16px}.metrics{grid-template-columns:repeat(2,1fr)}.metric strong{font-size:18px}.head{align-items:flex-start}}
 .admin-shell{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:100vh;transition:grid-template-columns .26s cubic-bezier(.2,.7,.2,1)}.admin-sidebar{position:sticky;top:0;height:100vh;padding:25px 16px;background:#fbfcfa;border-right:1px solid var(--line);display:flex;flex-direction:column}.admin-brand{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:750;padding:0 9px 34px}.admin-mark{width:32px;height:32px;display:grid;place-items:center;background:var(--green);color:white;border-radius:10px}.admin-nav-label{padding:0 10px;color:#98a19b;font-size:10px;font-weight:700;letter-spacing:1px;margin-bottom:9px}.admin-nav{display:grid;gap:4px}.admin-nav a{display:flex;gap:12px;align-items:center;padding:11px 10px;border-radius:9px;color:#66736b;text-decoration:none}.admin-nav a:hover,.admin-nav a.active{background:#e8f4ee;color:var(--green);font-weight:650}.admin-nav-icon{width:34px;height:34px;flex:0 0 34px;display:grid;place-items:center;border-radius:9px;background:#f0f3f0;color:#758078;transition:background .18s ease,color .18s ease}.admin-nav a:hover .admin-nav-icon,.admin-nav a.active .admin-nav-icon{background:#d5ebe0;color:var(--green)}.admin-nav-icon svg{display:block;width:18px;height:18px}.admin-sidebar{transition:padding .24s ease}.admin-nav a{transition:color .18s ease,background .18s ease,padding .24s ease,gap .24s ease}.metric-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.admin-shell .metric .metric-icon{width:30px;height:30px;flex:0 0 30px;border-radius:9px;background:#e8f4ee;color:var(--green);display:grid;place-items:center}.admin-shell .metric .metric-icon svg{display:block;width:16px;height:16px}.admin-side-foot{margin-top:auto;border-top:1px solid var(--line);padding:15px 10px 0;color:var(--muted);font-size:11px}.admin-toggle{border:1px solid var(--line);background:#fff;border-radius:8px;width:36px;height:36px;color:var(--muted);margin-right:9px}.admin-title-wrap{display:flex;align-items:center;gap:8px}.admin-shell.collapsed{grid-template-columns:78px minmax(0,1fr)}.admin-shell.collapsed .admin-sidebar{padding-left:11px;padding-right:11px}.admin-shell.collapsed .admin-brand{justify-content:center;padding-left:0;padding-right:0}.admin-shell.collapsed .admin-brand-name,.admin-shell.collapsed .admin-nav-text{opacity:0;visibility:hidden;max-width:0;overflow:hidden;transition:opacity .18s ease,max-width .24s ease}.admin-shell.collapsed .admin-nav-label,.admin-shell.collapsed .admin-side-foot{opacity:0;visibility:hidden;max-height:0;margin:0;padding-top:0;padding-bottom:0;overflow:hidden;transition:opacity .18s ease,max-height .24s ease}.admin-shell.collapsed .admin-nav a{justify-content:center;padding-left:8px;padding-right:8px}.admin-shell.collapsed .admin-nav-icon{width:auto}.admin-shell.collapsed .admin-brand-name,.admin-shell.collapsed .admin-nav-text{opacity:0;visibility:hidden;max-width:0;overflow:hidden;transition:opacity .18s ease,max-width .24s ease}.admin-shell[data-page="overview"] [data-admin-view]:not([data-admin-view="overview"]),.admin-shell[data-page="transactions"] [data-admin-view]:not([data-admin-view="transactions"]),.admin-shell[data-page="reconciliation"] [data-admin-view]:not([data-admin-view="reconciliation"]),.admin-shell[data-page="customers"] [data-admin-view]:not([data-admin-view="customers"]),.admin-shell[data-page="webhooks"] [data-admin-view]:not([data-admin-view="webhooks"]),.admin-shell[data-page="flags"] [data-admin-view]:not([data-admin-view="flags"]){display:none!important}.admin-shell .wrap{max-width:none;width:100%;padding:32px clamp(20px,3.3vw,52px)}.admin-shell .title{font-size:29px;letter-spacing:-.8px}.admin-shell .panel{box-shadow:0 8px 28px #1b352308;border-radius:14px;padding:19px}.admin-shell .metric{box-shadow:0 5px 18px #1b352306}.admin-shell .metrics{grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}.admin-shell .metric strong{font-size:21px}.admin-shell table{min-width:820px}.admin-shell .intro{line-height:1.6}
 .admin-shell .finance-panel{padding:0;overflow:hidden}.finance-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:22px 24px 17px}.finance-head h2{margin:0 0 4px!important;font-size:16px!important}.finance-head p{margin:0;color:var(--muted);font-size:12px}.finance-tag{display:inline-flex;align-items:center;gap:7px;padding:6px 10px;border-radius:20px;background:#edf5f0;color:var(--green);font-size:10px;font-weight:700;white-space:nowrap}.finance-tag:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}.finance-tag.failed{background:#fff0ed;color:var(--red)}.finance-tag.pending{background:#fff5e8;color:var(--amber)}.finance-primary{margin:0 24px 17px;padding:17px 19px;border:1px solid #e4eee7;border-radius:12px;background:linear-gradient(110deg,#f5faf6,#fff);display:flex;align-items:center;justify-content:space-between;gap:18px}.finance-primary-label{font-size:11px;color:var(--muted)}.finance-primary strong{display:block;margin-top:3px;font-size:27px;letter-spacing:-.7px}.finance-primary small{display:block;color:var(--muted);font-size:10px;margin-top:3px}.finance-primary-icon{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;background:#e5f2e9;color:var(--green);font-size:19px;flex:none}.finance-breakdown{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:0 24px 18px}.finance-stat{padding:12px 13px;border:1px solid var(--line);border-radius:10px;background:#fff}.finance-stat span{display:block;color:var(--muted);font-size:10px;line-height:1.4}.finance-stat strong{display:block;margin-top:5px;font-size:15px;letter-spacing:-.2px}.finance-stat span small{font-size:9px}.finance-note{margin:0 24px;padding:13px 0 17px;border-top:1px solid #edf0ed;color:var(--muted);font-size:10px;line-height:1.6}.finance-note strong{color:var(--ink);font-weight:650}.treasury-layout{display:grid;grid-template-columns:minmax(220px,.85fr) minmax(0,1.5fr);gap:20px;padding:0 24px 21px}.treasury-amount{padding:18px;border-radius:12px;background:linear-gradient(145deg,#f1f8f3,#fbfdfb);border:1px solid #e4eee7}.treasury-amount span{display:block;font-size:10px;color:var(--muted)}.treasury-amount strong{display:block;font-size:26px;letter-spacing:-.6px;margin-top:5px}.treasury-amount small{font-size:11px;color:var(--muted)}.treasury-details{display:grid;grid-template-columns:1fr 1fr;gap:10px}.treasury-detail{padding:11px 12px;background:#fafbfa;border:1px solid #edf0ed;border-radius:9px;min-width:0}.treasury-detail span{display:block;color:var(--muted);font-size:10px}.treasury-detail strong{display:block;margin-top:4px;font-size:13px;overflow-wrap:anywhere}.treasury-address{grid-column:1/-1}.treasury-address code{font-size:10px;color:#59655d;word-break:break-all}.treasury-foot{margin:0 24px;padding:12px 0 17px;border-top:1px solid #edf0ed;color:var(--muted);font-size:10px;line-height:1.6}.treasury-error{margin:0 24px 14px;padding:9px 11px;background:#fff6e9;border-radius:8px;color:var(--amber);font-size:11px}
@@ -975,6 +1046,10 @@ adminDashboardHtml = adminDashboardHtml
   .replaceAll("Compare Tembo confirmations, saved quote calculations and internal USD ledger credits.", "Compare Tembo confirmations, saved quote calculations, TANDUSD ledger entries and Stellar confirmations.")
   .replaceAll("Ledger USD", "TANDUSD ledger")
   .replaceAll("Tembo, quote and ledger agree", "Tembo, quote, Stellar and ledger agree");
+
+adminDashboardHtml = adminDashboardHtml
+  .replace("</head>", `${adminDashboardStyles}</head>`)
+  .replace('<span class="admin-mark">T</span>', `<span class="admin-mark">${tandpayAdminMark}</span>`);
 
 const dashboardHtml = `<!doctype html>
 <html lang="en">
