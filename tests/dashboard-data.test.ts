@@ -23,7 +23,7 @@ describe("account-scoped dashboard data", () => {
     const walletFindUnique = vi.fn().mockResolvedValue({ usdMicroBalance: 248_600_000n });
     const transactionFindMany = vi.fn().mockResolvedValue([{
       id: "tx1", kind: "DEPOSIT", status: "COMPLETED", tzsAmount: 100_000n,
-      usdMicro: 39_200_000n, createdAt: new Date("2026-11-27T10:42:00.000Z"),
+      usdMicro: 39_200_000n, createdAt: new Date("2026-11-27T10:42:00.000Z"), chainTxHash: null,
     }]);
     const store = {
       user: { findUnique: userFindUnique },
@@ -37,7 +37,7 @@ describe("account-scoped dashboard data", () => {
       usdMicroBalance: "248600000",
       recentTransactions: [{
         id: "tx1", kind: "DEPOSIT", status: "COMPLETED", tzsAmount: "100000",
-        usdMicro: "39200000", createdAt: "2026-11-27T10:42:00.000Z",
+        usdMicro: "39200000", createdAt: "2026-11-27T10:42:00.000Z", chainTxHash: null,
       }],
     });
     expect(walletFindUnique).toHaveBeenCalledWith({ where: { userId: "u1" }, select: { usdMicroBalance: true } });

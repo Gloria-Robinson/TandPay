@@ -25,6 +25,7 @@ describe("signup", () => {
 
     const result = await signup({ user: { create } }, {
       displayName: "  Amina Hassan ", phone: "0712345678", whatsappPhone: "+255 712 345 678",
+      passwordHash: "test-password-hash",
     });
 
     expect(result).toMatchObject({
@@ -43,8 +44,8 @@ describe("signup", () => {
 
   it("rejects invalid name and phone before creating an account", async () => {
     const create = vi.fn();
-    await expect(signup({ user: { create } }, { displayName: "X", phone: "0712345678", whatsappPhone: "0712345678" })).rejects.toThrow();
-    await expect(signup({ user: { create } }, { displayName: "Amina", phone: "123", whatsappPhone: "0712345678" })).rejects.toThrow();
+    await expect(signup({ user: { create } }, { displayName: "X", phone: "0712345678", whatsappPhone: "0712345678", passwordHash: "hash" })).rejects.toThrow();
+    await expect(signup({ user: { create } }, { displayName: "Amina", phone: "123", whatsappPhone: "0712345678", passwordHash: "hash" })).rejects.toThrow();
     expect(create).not.toHaveBeenCalled();
   });
 });
