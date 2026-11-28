@@ -26,6 +26,10 @@ describe("WhatsApp deposit commands", () => {
     expect(parseWhatsAppDepositCommand("ADD 499")).toBeNull();
     expect(parseWhatsAppDepositCommand("DEPOSIT 2000001")).toBeNull();
     expect(parseWhatsAppDepositCommand("DEPOSIT 1e4")).toBeNull();
+    expect(parseWhatsAppDepositCommand("I want to get 1 USD", { rateTzsPerUsd: 2550, spreadBps: 0, feeTzs: 0 }))
+      .toEqual({ type: "DEPOSIT", amountTzs: 2550, requestedUsd: "1" });
+    expect(parseWhatsAppDepositCommand("Can I buy 2.50 dollars?", { rateTzsPerUsd: 2550, spreadBps: 0, feeTzs: 100 }))
+      .toEqual({ type: "DEPOSIT", amountTzs: 6475, requestedUsd: "2.50" });
     expect(formatTzs(10_000)).toMatch(/10,000/);
   });
 });

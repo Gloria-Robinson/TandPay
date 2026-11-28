@@ -1,52 +1,56 @@
-# WhatsApp Cloud API setup
+# Kapso WhatsApp setup
 
-TandPay handles Meta's webhook verification at `GET /webhooks/whatsapp` and receives signed Cloud API events at `POST /webhooks/whatsapp`.
+TandPay receives Kapso v2 events at `POST /webhooks/whatsapp` and sends replies through the official `@kapso/whatsapp-cloud-api` SDK.
 
-## Meta test app values
+## Configuration
 
-In Meta for Developers, configure the WhatsApp webhook callback as:
+Connect a WhatsApp number in Kapso, then set these private values in `.env`:
 
-`https://<public-https-host>/webhooks/whatsapp`
+```dotenv
+KAPSO_API_KEY=
+KAPSO_PHONE_NUMBER_ID=597907523413541
+KAPSO_WEBHOOK_SECRET=
+KAPSO_WEBHOOK_URL=https://your-public-host.example/webhooks/whatsapp
+KAPSO_API_BASE_URL=https://api.kapso.ai
+META_GRAPH_VERSION=v24.0
+WHATSAPP_DEPOSITS_ENABLED=true
+```
 
-Set its Verify Token to the same private value as `WHATSAPP_VERIFY_TOKEN` in `.env`, and subscribe to the `messages` field. For local development, use an HTTPS tunnel to the running TandPay server. Add the test recipient in WhatsApp API Setup before sending a message.
+`KAPSO_PHONE_NUMBER_ID` is the phone-number ID, not the WhatsApp Business Account ID or visible phone number. Generate a webhook secret with `openssl rand -hex 32`; do not commit it.
 
-Fill these values in `.env` (do not commit them):
+For local testing, start TandPay and expose it through HTTPS:
 
-- `WHATSAPP_VERIFY_TOKEN`: a secret you choose and enter in Meta's webhook configuration.
-- `WHATSAPP_APP_SECRET`: App Secret from the Meta app settings; used to verify `X-Hub-Signature-256` against the raw payload.
-- `WHATSAPP_ACCESS_TOKEN`: access token authorized to send WhatsApp messages.
-- `WHATSAPP_PHONE_NUMBER_ID`: the numeric Phone Number ID shown in WhatsApp API Setup, not the visible number, WABA ID, or an incoming message ID.
-- `WHATSAPP_GRAPH_API_VERSION`: a currently supported version such as `vX.Y`.
+```bash
+npm run dev
+ngrok http 3000
+```
 
-## Behaviors implemented
+Set `KAPSO_WEBHOOK_URL` to the current ngrok HTTPS URL plus `/webhooks/whatsapp`, restart TandPay, then register the phone-number webhook:
 
-- Text commands: `HELP`, `BALANCE`, `DEPOSIT <TZS>`, then `YES` or `NO` to confirm/cancel.
-- Unsupported inbound media types receive a short text reply explaining which text commands to use.
-- Delivery/read status-only webhooks are acknowledged and ignored as non-command events.
-- Each inbound message is recorded by its Meta message ID before processing. TandPay marks it processed after successfully sending the reply; processing failures return a retryable HTTP error, and completed duplicate IDs are skipped.
-- Tembo completion notices are sent only to a WhatsApp number marked verified on the TandPay account.
+```bash
+npm run kapso:setup-webhook
+```
 
-## Optional template for deposit completion
+The setup script registers a Kapso v2 phone-number webhook for `whatsapp.message.received`. TandPay verifies `X-Webhook-Signature` against the exact raw request body and deduplicates messages by their WhatsApp message ID.
 
-Create and get approval for a **utility** message template with one body variable, for example:
+## Customer flow
 
-`Deposit complete: ${{1}} USD has been credited to your TandPay balance.`
+- `HELP` or `MAMBO` explains the available actions.
+- `BALANCE` or `SALIO` returns the account's USD display balance.
+- `DEPOSIT 10000`, `WEKA 10000`, or a natural request such as `I want to get 1 USD` creates a five-minute quote.
+- `YES` or `NDIO` consumes the quote once and asks Snippe to send a mobile-money prompt.
+- `NO` or `HAPANA` cancels the quote.
+- A successful verified Snippe webhook settles demo TANDUSD on Stellar testnet and sends a WhatsApp completion message. A pending or failed provider result never credits the wallet.
 
-Set the exact approved template name and language in `.env`:
+Kapso AI agents can be added as the natural-language conversation layer on the free plan. Keep balance lookup, quoting, confirmation, Snippe collection, and Stellar settlement in TandPay's backend. Do not configure both a Kapso agent and this webhook to answer the same inbound event, or customers will receive duplicate replies.
+
+## Optional completion template
+
+For notifications outside WhatsApp's customer-service window, configure an approved utility template:
 
 ```dotenv
 WHATSAPP_DEPOSIT_TEMPLATE_NAME=tandpay_deposit_completed
 WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE=en
 ```
 
-The locale must match the approved template exactly (Meta templates commonly use a locale such as `en_US`). If these settings are empty, TandPay uses a regular text notification; that may be rejected when the customer-service reply window is closed. Meta requires a template message for a business-initiated message outside that window. [Meta message templates](https://developers.facebook.com/docs/graph-api/reference/whats-app-business-account/message_templates/)
-
-## First manual test
-
-1. Start PostgreSQL and TandPay, and start the HTTPS tunnel.
-2. Enter the tunnel callback URL and verify token in the Meta app's WhatsApp webhook configuration.
-3. Send `HELP` from the allowed test recipient; confirm the reply arrives.
-4. Send `BALANCE`; confirm TandPay returns the account's internal USD credit.
-5. Try `DEPOSIT 10000`; inspect the quote, reply `NO`, then repeat and reply `YES` only when Tembo test credentials and treasury settings are ready.
-
-Meta's official docs cover [webhook verification and event delivery](https://developers.facebook.com/docs/graph-api/webhooks/getting-started/) and the [WhatsApp Cloud API message endpoint](https://developers.facebook.com/documentation/business-messaging/whatsapp/overview).
+If no template is configured, TandPay sends a normal text message, which WhatsApp may reject outside the service window.

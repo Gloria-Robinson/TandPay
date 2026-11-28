@@ -12,11 +12,13 @@
     "start": "node dist/src/server.js",
     "account:set-password": "tsx src/scripts/set-legacy-password.ts",
     "admin:hash-password": "tsx src/scripts/generate-admin-password-hash.ts",
+    "kapso:setup-webhook": "tsx src/scripts/setup-kapso-webhook.ts",
     "stellar:setup-tandusd": "tsx src/scripts/setup-testnet-tandusd.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@kapso/whatsapp-cloud-api": "^0.4.0",
     "@prisma/client": "^6.8.2",
     "@stellar/stellar-sdk": "^17.4.0",
     "dotenv": "^16.5.0",
