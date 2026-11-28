@@ -27,7 +27,7 @@ async function setLegacyPassword(phoneInput: string) {
   const terminal = createInterface({ input: stdin, output: stdout });
   try {
     const user = await userStore.findUnique({ where: { phoneHash } });
-    if (!user) throw new Error("No Paylo account uses that mobile number.");
+    if (!user) throw new Error("No TandPay account uses that mobile number.");
     if (user.passwordHash) throw new Error("That account already has a password; use the sign-in page.");
     const password = await terminal.question("Choose a new password (10–128 characters): ");
     const passwordHash = await hashPassword(password);

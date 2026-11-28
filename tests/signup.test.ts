@@ -15,7 +15,7 @@ describe("normalizeTanzaniaPhone", () => {
 });
 
 describe("signup", () => {
-  it("creates a Paylo account and empty wallet, retaining phone hashes and pending verification state", async () => {
+  it("creates a TandPay account and empty wallet, retaining phone hashes and pending verification state", async () => {
     const create = vi.fn().mockImplementation(async ({ data }) => ({
       id: "user-id", accountNumber: data.accountNumber, displayName: data.displayName,
       phoneE164: data.phoneE164, whatsappPhoneE164: data.whatsappPhoneE164,
@@ -32,7 +32,7 @@ describe("signup", () => {
       whatsappPhone: "+255712345678", phoneVerified: false, whatsappVerified: false,
       wallet: { id: "wallet-id", usdMicroBalance: "0" },
     });
-    expect(result.accountNumber).toMatch(/^PAY-[A-F0-9]{10}$/);
+    expect(result.accountNumber).toMatch(/^TAND-[A-F0-9]{10}$/);
     const data = create.mock.calls[0]?.[0]?.data;
     expect(data).toBeDefined();
     if (!data) throw new Error("Expected signup store to receive user data");

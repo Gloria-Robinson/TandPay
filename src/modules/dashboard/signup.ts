@@ -61,7 +61,7 @@ export async function signup(store: SignupStore, input: unknown) {
   const whatsappPhoneHash = createHash("sha256").update(whatsappPhoneE164).digest("hex");
   const user = await store.user.create({
     data: {
-      accountNumber: `PAY-${randomBytes(5).toString("hex").toUpperCase()}`,
+      accountNumber: `TAND-${randomBytes(5).toString("hex").toUpperCase()}`,
       displayName: parsed.displayName,
       phoneE164,
       phoneHash,

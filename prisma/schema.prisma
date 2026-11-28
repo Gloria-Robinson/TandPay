@@ -88,9 +88,12 @@ model Transaction {
   rateTzsPerUsd  BigInt
   spreadBps      Int
   feeTzs         BigInt            @default(0)
-  payloFeeTzs    BigInt            @default(0)
+  // Map to the existing column so existing fee history survives the rebrand.
+  tandpayFeeTzs   BigInt             @default(0) @map("payloFeeTzs")
   providerFeeTzs BigInt            @default(0)
-  snippeRef      String?           @unique
+  providerReference String?        @unique @map("snippeRef")
+  providerTransactionId String?    @unique
+  providerUpdatedAt DateTime?
   providerStatus String?
   idempotencyKey String            @unique
   chainTxHash    String?           @unique

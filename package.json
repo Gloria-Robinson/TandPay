@@ -1,8 +1,8 @@
 {
-  "name": "paylo",
+  "name": "tandpay",
   "version": "0.1.0",
   "private": true,
-  "description": "Paylo testnet and sandbox fintech prototype",
+  "description": "TandPay testnet and sandbox fintech prototype",
   "engines": {
     "node": ">=20"
   },

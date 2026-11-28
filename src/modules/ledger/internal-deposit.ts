@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 
-/** Credit the user's internal Paylo USD balance after a verified TZS collection. */
+/** Credit the user's internal TandPay USD balance after a verified TZS collection. */
 export async function creditInternalDeposit(prisma: PrismaClient, transactionId: string): Promise<void> {
   await prisma.$transaction(async (db) => {
     const transaction = await db.transaction.findUnique({ where: { id: transactionId } });
