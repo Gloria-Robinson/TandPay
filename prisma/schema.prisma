@@ -98,6 +98,11 @@ model Transaction {
   idempotencyKey String            @unique
   chainTxHash    String?           @unique
   stellarTxXdr   String?
+  stellarAssetCode String?
+  stellarAssetIssuer String?
+  stellarSource String?
+  stellarDestination String?
+  stellarConfirmedAt DateTime?
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   user           User              @relation(fields: [userId], references: [id])

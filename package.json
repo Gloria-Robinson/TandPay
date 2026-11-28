@@ -9,10 +9,10 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/server.js",
+    "start": "node dist/src/server.js",
     "account:set-password": "tsx src/scripts/set-legacy-password.ts",
     "admin:hash-password": "tsx src/scripts/generate-admin-password-hash.ts",
-    "stellar:trustline": "npm run build && node dist/src/scripts/add-testnet-usdc-trustline.js",
+    "stellar:setup-tandusd": "tsx src/scripts/setup-testnet-tandusd.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },
