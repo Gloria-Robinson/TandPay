@@ -5,9 +5,8 @@ import { readDashboardData } from "./modules/dashboard/dashboard-data.js";
 import { normalizeTanzaniaPhone, signup } from "./modules/dashboard/signup.js";
 import { prisma } from "./modules/dashboard/prisma.js";
 import { WhatsAppClient } from "./modules/whatsapp/client.js";
-import { verifyMetaChallenge, verifyMetaWebhookSignature } from "./modules/whatsapp/signature.js";
+import { parseKapsoMessageWebhook, verifyKapsoWebhookSignature } from "./modules/whatsapp/kapso-webhook.js";
 import { processTemboCollectionCallback, verifyTemboCallbackToken } from "./modules/tembo/process-webhook.js";
-import { TemboClient, temboConfigReady, withTemboCallbackToken } from "./modules/tembo/client.js";
 import { processSnippeWebhook } from "./modules/snippe/process-webhook.js";
 import { SnippeClient, SnippeError } from "./modules/snippe/client.js";
 import { parseWhatsAppDepositCommand, formatTzs } from "./modules/whatsapp/payment-command.js";
@@ -53,6 +52,20 @@ const loggerOptions = {
 };
 
 export const app = Fastify({ logger: loggerOptions });
+
+function kapsoMessagingReady(): boolean {
+  return Boolean(env.KAPSO_API_KEY && env.KAPSO_PHONE_NUMBER_ID);
+}
+
+function createWhatsAppClient(): WhatsAppClient {
+  if (!env.KAPSO_API_KEY || !env.KAPSO_PHONE_NUMBER_ID) throw new Error("Kapso messaging is not configured");
+  return new WhatsAppClient({
+    apiKey: env.KAPSO_API_KEY,
+    phoneNumberId: env.KAPSO_PHONE_NUMBER_ID,
+    apiBaseUrl: env.KAPSO_API_BASE_URL,
+    graphApiVersion: env.META_GRAPH_VERSION,
+  });
+}
 
 declare module "fastify" {
   interface FastifyRequest { rawBody: string | null }
@@ -210,7 +223,7 @@ app.post("/webhooks/tembo/collection", async (request, reply) => {
     });
     if (!result.duplicate) app.log.info({ status: result.event.status, outcome: result.outcome }, "Processed Tembo collection callback");
     if (!result.duplicate && result.outcome === "settled" && result.event.status === "PAYMENT_ACCEPTED" &&
-        env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_GRAPH_API_VERSION) {
+        kapsoMessagingReady()) {
       try {
         const settled = await prisma.transaction.findUnique({
           where: { providerReference: result.event.reference },
@@ -219,7 +232,7 @@ app.post("/webhooks/tembo/collection", async (request, reply) => {
         if (settled?.status === "COMPLETED" && settled.user.whatsappPhoneE164 && settled.user.whatsappVerifiedAt) {
           const dollars = settled.usdMicro / 1_000_000n;
           const cents = (settled.usdMicro % 1_000_000n) / 10_000n;
-          const messaging = new WhatsAppClient({ accessToken: env.WHATSAPP_ACCESS_TOKEN, phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID, graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION });
+          const messaging = createWhatsAppClient();
           const amount = `${dollars}.${cents.toString().padStart(2, "0")}`;
           if (env.WHATSAPP_DEPOSIT_TEMPLATE_NAME && env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE) {
             await messaging.sendTemplate(settled.user.whatsappPhoneE164, env.WHATSAPP_DEPOSIT_TEMPLATE_NAME, env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE, [amount]);
@@ -282,7 +295,7 @@ app.post("/webhooks/snippe", async (request, reply) => {
       duplicate: result.duplicate,
     }, "Snippe webhook processed");
     if (!result.duplicate && result.outcome === "settled" && result.event.type === "payment.completed" &&
-        env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_GRAPH_API_VERSION) {
+        kapsoMessagingReady()) {
       try {
         const settled = await prisma.transaction.findFirst({
           where: { OR: [{ providerReference: result.event.data.reference }, { id: typeof result.event.data.metadata?.tandpayTransactionId === "string" ? result.event.data.metadata.tandpayTransactionId : "" }] },
@@ -291,7 +304,7 @@ app.post("/webhooks/snippe", async (request, reply) => {
         if (settled?.status === "COMPLETED" && settled.user.whatsappPhoneE164 && settled.user.whatsappVerifiedAt) {
           const dollars = settled.usdMicro / 1_000_000n;
           const cents = (settled.usdMicro % 1_000_000n) / 10_000n;
-          const messaging = new WhatsAppClient({ accessToken: env.WHATSAPP_ACCESS_TOKEN, phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID, graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION });
+          const messaging = createWhatsAppClient();
           const amount = `${dollars}.${cents.toString().padStart(2, "0")}`;
           if (env.WHATSAPP_DEPOSIT_TEMPLATE_NAME && env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE) {
             await messaging.sendTemplate(settled.user.whatsappPhoneE164, env.WHATSAPP_DEPOSIT_TEMPLATE_NAME, env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE, [amount]);
@@ -690,57 +703,49 @@ app.get("/api/admin/overview", async (request, reply) => {
   }
 });
 
-app.get<{ Querystring: { "hub.mode"?: string; "hub.verify_token"?: string; "hub.challenge"?: string } }>("/webhooks/whatsapp", async (request, reply) => {
-  if (!env.WHATSAPP_VERIFY_TOKEN) return reply.code(503).send("WhatsApp webhook is not configured");
-  const challenge = verifyMetaChallenge({
-    mode: request.query["hub.mode"],
-    verifyToken: request.query["hub.verify_token"],
-    expectedToken: env.WHATSAPP_VERIFY_TOKEN,
-    challenge: request.query["hub.challenge"],
-  });
-  if (!challenge) return reply.code(403).send("Forbidden");
-  return reply.type("text/plain").send(challenge);
-});
-
 app.post("/webhooks/whatsapp", async (request, reply) => {
-  if (!env.WHATSAPP_APP_SECRET) {
-    return reply.code(503).send({ error: "WhatsApp webhook is not configured." });
+  if (!env.KAPSO_WEBHOOK_SECRET || !env.KAPSO_PHONE_NUMBER_ID) {
+    return reply.code(503).send({ error: "Kapso webhook is not configured." });
   }
-  const signatureHeader = request.headers["x-hub-signature-256"];
+  const signatureHeader = request.headers["x-webhook-signature"];
   const signature = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
-  if (typeof request.rawBody !== "string" || !verifyMetaWebhookSignature(request.rawBody, signature, env.WHATSAPP_APP_SECRET)) {
+  if (typeof request.rawBody !== "string" || !verifyKapsoWebhookSignature(request.rawBody, signature, env.KAPSO_WEBHOOK_SECRET)) {
     return reply.code(401).send({ error: "Invalid webhook signature." });
   }
-  const payload = request.body as {
-    entry?: Array<{ changes?: Array<{ value?: {
-      messages?: Array<{ id?: string; from?: string; type?: string; text?: { body?: string } }>;
-      statuses?: Array<{ id?: string; status?: string }>;
-    } }> }>;
-  };
-  const changes = payload.entry?.flatMap((entry) => entry.changes ?? []) ?? [];
-  const messages = changes.flatMap((change) => change.value?.messages ?? []);
-  const statusCount = changes.reduce((count, change) => count + (change.value?.statuses?.length ?? 0), 0);
-  if (messages.length === 0) {
-    if (statusCount > 0) app.log.debug({ statusCount }, "Acknowledged WhatsApp delivery/read status updates");
-    return reply.code(200).send({ received: true, messages: 0, statuses: statusCount });
+  const eventHeader = request.headers["x-webhook-event"];
+  const event = Array.isArray(eventHeader) ? eventHeader[0] : eventHeader;
+  const idempotencyHeader = request.headers["x-idempotency-key"];
+  const idempotencyKey = Array.isArray(idempotencyHeader) ? idempotencyHeader[0] : idempotencyHeader;
+  if (event !== "whatsapp.message.received") {
+    request.log.debug({ event, idempotencyKey }, "Acknowledged unhandled Kapso webhook event");
+    return reply.code(200).send({ received: true, ignored: true });
   }
-  if (!env.WHATSAPP_ACCESS_TOKEN || !env.WHATSAPP_PHONE_NUMBER_ID || !env.WHATSAPP_GRAPH_API_VERSION) {
-    return reply.code(503).send({ error: "WhatsApp message sending is not configured." });
+  let messages;
+  try {
+    messages = parseKapsoMessageWebhook(request.rawBody);
+  } catch (error) {
+    request.log.warn({ err: error, event, idempotencyKey }, "Rejected malformed Kapso webhook payload");
+    return reply.code(400).send({ error: "Invalid Kapso webhook payload." });
   }
-  const messaging = new WhatsAppClient({ accessToken: env.WHATSAPP_ACCESS_TOKEN, phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID, graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION });
+  if (messages.some((message) => message.phoneNumberId !== env.KAPSO_PHONE_NUMBER_ID)) {
+    return reply.code(400).send({ error: "Webhook phone number does not match TandPay configuration." });
+  }
+  if (!kapsoMessagingReady()) return reply.code(503).send({ error: "Kapso message sending is not configured." });
+  const messaging = createWhatsAppClient();
+  request.log.info({ event, idempotencyKey, messageCount: messages.length }, "Kapso WhatsApp webhook received");
   for (const message of messages) {
     if (!message.id || !message.from) continue;
     try {
       let webhookEvent: { id: string; processedAt: Date | null; payloadJson: string | null } | null = null;
       try {
         webhookEvent = await prisma.webhookEvent.create({ data: {
-          provider: "whatsapp", providerEventId: message.id,
+          provider: "kapso", providerEventId: message.id,
           payloadJson: JSON.stringify({ from: message.from, type: message.type ?? "text", textBody: message.text?.body ?? null }),
         } });
       } catch (error) {
         if (typeof error === "object" && error !== null && "code" in error && error.code === "P2002") {
           webhookEvent = await prisma.webhookEvent.findUnique({
-            where: { provider_providerEventId: { provider: "whatsapp", providerEventId: message.id } },
+            where: { provider_providerEventId: { provider: "kapso", providerEventId: message.id } },
             select: { id: true, processedAt: true, payloadJson: true },
           });
           if (webhookEvent?.processedAt) continue;
@@ -767,9 +772,9 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
         }
         const command = messageText?.trim().toUpperCase() ?? "";
         if (!messageText) {
-          responseText = "I can currently read text messages. Send HELP or BALANCE, or use Add money in the TandPay dashboard.";
+          responseText = "I can currently read text messages. Send HELP or BALANCE, or say “I want to get 1 USD”.";
         } else if (["HELP", "MAMBO", "START"].includes(command)) {
-          responseText = `Hi ${user.displayName}! Try BALANCE to view your TandPay USD balance. For deposits, use Add money in the TandPay dashboard while WhatsApp collections are paused.`;
+          responseText = `Hi ${user.displayName}! Try BALANCE to view your TandPay USD balance, or say “I want to get 1 USD” to receive a quote before any payment prompt is sent.`;
         } else if (["BALANCE", "SALIO"].includes(command)) {
           const micro = user.wallet?.usdMicroBalance ?? 0n;
           const cents = micro / 10_000n;
@@ -791,9 +796,8 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
               responseText = "I could not verify that request. Start a new one with DEPOSIT 10000.";
             } else if (!user.whatsappVerifiedAt || !user.phoneE164) {
               responseText = "This account has no verified WhatsApp ownership, so I cannot start a collection. Account verification will be needed first.";
-            } else if (!temboConfigReady({ enabled: env.TEMBO_COLLECTIONS_ENABLED === "true", accountId: env.TEMBO_ACCOUNT_ID, secretKey: env.TEMBO_SECRET_KEY, baseUrl: env.TEMBO_BASE_URL,
-              channel: env.TEMBO_COLLECTION_CHANNEL, callbackUrl: env.TEMBO_COLLECTION_CALLBACK_URL, webhookToken: env.TEMBO_WEBHOOK_TOKEN }) || !stellarSettlementConfigReady()) {
-              responseText = "Deposit collection is not ready: TandPay needs Tembo credentials, an HTTPS callback setup, and complete TANDUSD testnet configuration. No payment was requested.";
+            } else if (env.SNIPPE_COLLECTIONS_ENABLED !== "true" || !env.SNIPPE_API_KEY || !env.SNIPPE_WEBHOOK_SECRET || !env.SNIPPE_WEBHOOK_URL || !stellarSettlementConfigReady()) {
+              responseText = "Deposit collection is not ready: TandPay needs Snippe credentials, an HTTPS callback, and complete TANDUSD testnet configuration. No payment was requested.";
             } else if (!intent.rateTzsPerUsd || !intent.usdMicro) {
               responseText = "This quote is outdated. Send DEPOSIT with the amount again to get a fresh quote.";
             } else {
@@ -808,8 +812,8 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
               }
               const confirmedAt = new Date();
               const claim = await prisma.pendingAction.updateMany({
-                where: { id: pending.id, userId: user.id, confirmedAt: null, expiresAt: { gt: confirmedAt } },
-                data: { confirmedAt },
+                where: { id: pending.id, userId: user.id, confirmedAt: null, consumedAt: null, expiresAt: { gt: confirmedAt } },
+                data: { confirmedAt, consumedAt: confirmedAt },
               });
               if (claim.count !== 1) {
                 responseText = "That request has expired or was already handled. Send DEPOSIT 10000 to start a new request.";
@@ -818,7 +822,7 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
                 continue;
               }
               const amountTzs = intent.amountTzs!;
-              const idem = randomUUID();
+              const idem = randomUUID().replaceAll("-", "").slice(0, 30);
               const providerReference = `TP-${idem}`;
               const transaction = await prisma.transaction.create({ data: {
                 userId: user.id, kind: "DEPOSIT", status: "COLLECTION_PENDING", tzsAmount: BigInt(amountTzs),
@@ -827,29 +831,33 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
                 usdMicro: BigInt(intent.usdMicro!), idempotencyKey: idem, providerReference,
               } });
               try {
-                const callbackUrl = withTemboCallbackToken(env.TEMBO_COLLECTION_CALLBACK_URL!, env.TEMBO_WEBHOOK_TOKEN!);
-                const tembo = new TemboClient({ accountId: env.TEMBO_ACCOUNT_ID!, secretKey: env.TEMBO_SECRET_KEY!, baseUrl: env.TEMBO_BASE_URL!,
-                  channel: env.TEMBO_COLLECTION_CHANNEL!, callbackUrl });
-                const collection = await tembo.createCollection({
-                  amount: amountTzs, msisdn: user.phoneE164.replace(/^\+/, ""), idempotencyKey: idem,
-                  reference: providerReference, narration: `TandPay deposit ${transaction.id}`,
+                const [firstName = "TandPay", ...lastNames] = user.displayName.trim().split(/\s+/);
+                const snippe = new SnippeClient({ apiKey: env.SNIPPE_API_KEY!, baseUrl: env.SNIPPE_BASE_URL });
+                const collection = await snippe.createCollection({
+                  amountTzs, phoneNumber: user.phoneE164,
+                  firstName, lastName: lastNames.join(" ") || "Customer", email: `tandpay-${user.id}@example.test`,
+                  idempotencyKey: idem, webhookUrl: env.SNIPPE_WEBHOOK_URL!, metadata: { tandpayTransactionId: transaction.id },
                 });
                 await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: {
-                  providerTransactionId: collection.id, providerStatus: collection.status,
-                  providerUpdatedAt: collection.updatedAt ? new Date(collection.updatedAt) : new Date(),
+                  providerReference: collection.reference, providerStatus: collection.status, providerUpdatedAt: new Date(),
                 } });
-                responseText = `Tembo has started your TZS ${formatTzs(amountTzs)} collection request (reference ${collection.reference}). Follow the mobile-money prompt. TANDUSD is sent only after Tembo and Stellar testnet both confirm.`;
+                responseText = `Snippe accepted your TZS ${formatTzs(amountTzs)} request (reference ${collection.reference}). Check your phone and approve the mobile-money prompt with your PIN. Your USD balance changes only after Snippe and Stellar testnet both confirm.`;
               } catch (error) {
-                await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: { status: "FAILED", providerStatus: "collection_request_failed" } });
-                app.log.error({ err: error }, "Tembo collection request failed");
-                responseText = "I could not start the collection. No TandPay wallet balance was changed. Please try again later.";
+                const failure = error instanceof SnippeError ? `collection_request_failed_http_${error.status}${error.providerCode ? `_${error.providerCode}` : ""}` : "collection_request_failed";
+                await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: { status: "FAILED", providerStatus: failure } });
+                app.log.error({ err: error, transactionId: transaction.id }, "Snippe collection request failed from WhatsApp");
+                responseText = "I could not confirm that the Snippe prompt started. No TandPay balance was changed. Check your phone and try again later.";
               }
             }
           }
         } else {
-          const intent = parseWhatsAppDepositCommand(messageText);
+          const intent = parseWhatsAppDepositCommand(messageText, {
+            rateTzsPerUsd: env.DEMO_RATE_TZS_PER_USD,
+            spreadBps: env.DEMO_SPREAD_BPS,
+            feeTzs: env.DEMO_FEE_TZS,
+          });
           if (!intent) {
-            responseText = "Try BALANCE or HELP. Use Add money in the TandPay dashboard to request a deposit.";
+            responseText = "Try BALANCE or HELP. You can also say “I want to get 1 USD” to receive a deposit quote.";
           } else if (!env.WHATSAPP_DEPOSITS_ENABLED) {
             responseText = "WhatsApp deposit requests are paused while TandPay tests Snippe. Use Add money in the dashboard; no payment was requested.";
           } else if (!user.whatsappVerifiedAt) {
@@ -865,19 +873,18 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
             } });
             const quoteDollars = quote.usdMicro / 1_000_000n;
             const quoteCents = (quote.usdMicro % 1_000_000n) / 10_000n;
-            responseText = `Review your TandPay deposit:\nTZS ${formatTzs(intent.amountTzs)}\nAgreed rate: 1 USD = ${formatTzs(env.DEMO_RATE_TZS_PER_USD)} TZS${env.DEMO_SPREAD_BPS ? ` (plus ${env.DEMO_SPREAD_BPS} bps spread)` : ""}\nEstimated fee: TZS ${formatTzs(env.DEMO_FEE_TZS)}\nEstimated demo credit: ${quoteDollars}.${quoteCents.toString().padStart(2, "0")} TANDUSD. Final credit follows Tembo collection and Stellar testnet confirmation. TANDUSD has no real monetary value.\nReply YES to request mobile-money collection or NO to cancel. This quote expires in 5 minutes. No payment is requested until YES.`;
+            responseText = `Review your TandPay deposit:\nYou will pay: TZS ${formatTzs(intent.amountTzs)}\nAgreed rate: 1 USD = ${formatTzs(env.DEMO_RATE_TZS_PER_USD)} TZS${env.DEMO_SPREAD_BPS ? ` (plus ${env.DEMO_SPREAD_BPS} bps spread)` : ""}\nFee: TZS ${formatTzs(env.DEMO_FEE_TZS)}\nEstimated USD balance: $${quoteDollars}.${quoteCents.toString().padStart(2, "0")}\nReply YES to request the Snippe mobile-money prompt or NO to cancel. This quote expires in 5 minutes. No payment is requested until YES. After verified payment, demo TANDUSD settles on Stellar testnet and appears as USD in TandPay.`;
           }
         }
       }
       await messaging.sendText(message.from, responseText);
       await prisma.webhookEvent.update({ where: { id: webhookEvent.id }, data: { processedAt: new Date() } });
     } catch (error) {
-      app.log.error({ err: error, messageId: message.id }, "WhatsApp message processing failed; Meta may retry");
+      app.log.error({ err: error, messageId: message.id, idempotencyKey }, "WhatsApp message processing failed; Kapso may retry");
       return reply.code(503).send({ error: "Message processing failed; please retry." });
     }
   }
-  if (statusCount > 0) app.log.debug({ statusCount }, "Acknowledged WhatsApp delivery/read status updates");
-  return reply.code(200).send({ received: true, messages: messages.length, statuses: statusCount });
+  return reply.code(200).send({ received: true, messages: messages.length });
 });
 
 app.get("/", async (_request, reply) => {
