@@ -8,6 +8,8 @@ import { WhatsAppClient } from "./modules/whatsapp/client.js";
 import { verifyMetaChallenge, verifyMetaWebhookSignature } from "./modules/whatsapp/signature.js";
 import { processTemboCollectionCallback, verifyTemboCallbackToken } from "./modules/tembo/process-webhook.js";
 import { TemboClient, temboConfigReady, withTemboCallbackToken } from "./modules/tembo/client.js";
+import { processSnippeWebhook } from "./modules/snippe/process-webhook.js";
+import { SnippeClient, SnippeError } from "./modules/snippe/client.js";
 import { parseWhatsAppDepositCommand, formatTzs } from "./modules/whatsapp/payment-command.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -211,6 +213,59 @@ app.post("/webhooks/tembo/collection", async (request, reply) => {
   }
 });
 
+app.post("/webhooks/snippe", async (request, reply) => {
+  if (!env.SNIPPE_WEBHOOK_SECRET) return reply.code(503).send({ error: "Snippe callback is not configured." });
+  try {
+    if (typeof request.rawBody !== "string") throw new Error("Missing raw request body");
+    const timestamp = request.headers["x-webhook-timestamp"];
+    const signature = request.headers["x-webhook-signature"];
+    const result = await processSnippeWebhook(prisma, {
+      rawBody: request.rawBody,
+      timestamp: Array.isArray(timestamp) ? timestamp[0] : timestamp,
+      signature: Array.isArray(signature) ? signature[0] : signature,
+      secret: env.SNIPPE_WEBHOOK_SECRET,
+      demoFeeTzs: env.DEMO_FEE_TZS,
+      settleDeposit: async (id) => {
+        if (!stellarSettlementConfigReady()) throw new Error("TANDUSD settlement is not configured.");
+        await settleTandUsdDeposit(prisma, id, {
+          treasurySecret: env.STELLAR_TREASURY_SECRET!,
+          issuerPublicKey: env.STELLAR_TANDUSD_ISSUER_PUBLIC_KEY!,
+          encryptionKey: env.STELLAR_WALLET_ENCRYPTION_KEY!,
+        });
+      },
+    });
+    if (!result.duplicate) app.log.info({ type: result.event.type, outcome: result.outcome }, "Processed Snippe webhook");
+    if (!result.duplicate && result.outcome === "settled" && result.event.type === "payment.completed" &&
+        env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_GRAPH_API_VERSION) {
+      try {
+        const settled = await prisma.transaction.findFirst({
+          where: { OR: [{ providerReference: result.event.data.reference }, { id: typeof result.event.data.metadata?.tandpayTransactionId === "string" ? result.event.data.metadata.tandpayTransactionId : "" }] },
+          include: { user: { select: { whatsappPhoneE164: true, whatsappVerifiedAt: true } } },
+        });
+        if (settled?.status === "COMPLETED" && settled.user.whatsappPhoneE164 && settled.user.whatsappVerifiedAt) {
+          const dollars = settled.usdMicro / 1_000_000n;
+          const cents = (settled.usdMicro % 1_000_000n) / 10_000n;
+          const messaging = new WhatsAppClient({ accessToken: env.WHATSAPP_ACCESS_TOKEN, phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID, graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION });
+          const amount = `${dollars}.${cents.toString().padStart(2, "0")}`;
+          if (env.WHATSAPP_DEPOSIT_TEMPLATE_NAME && env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE) {
+            await messaging.sendTemplate(settled.user.whatsappPhoneE164, env.WHATSAPP_DEPOSIT_TEMPLATE_NAME, env.WHATSAPP_DEPOSIT_TEMPLATE_LANGUAGE, [amount]);
+          } else {
+            await messaging.sendText(settled.user.whatsappPhoneE164, `Deposit complete: $${amount} USD is now shown in your TandPay wallet. It was settled as ${amount} demo TANDUSD on Stellar testnet and has no real monetary value.`);
+          }
+        }
+      } catch (error) {
+        app.log.warn({ err: error }, "Could not send Snippe deposit completion message");
+      }
+    }
+    return reply.code(200).send({ received: true, duplicate: result.duplicate, outcome: result.outcome });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    const invalid = error instanceof SyntaxError || (error instanceof Error && error.name === "ZodError") || /webhook|signature|timestamp|callback/i.test(message);
+    app.log[invalid ? "warn" : "error"]({ err: error }, invalid ? "Rejected Snippe webhook" : "Snippe webhook processing failed; retry is safe");
+    return reply.code(invalid ? 400 : 503).send({ error: invalid ? "Invalid Snippe webhook." : "Webhook processing failed; please retry." });
+  }
+});
+
 app.get("/api/me", async (request, reply) => {
   const session = await getAccountSession(request);
   if (!session) return reply.code(401).send({ error: "Sign in to continue." });
@@ -276,9 +331,10 @@ app.post("/api/deposits/quote", async (request, reply) => {
       quoteId: pending.id, amountTzs: amountTzs.toString(), feeTzs: feeTzs.toString(),
       rateTzsPerUsd: env.DEMO_RATE_TZS_PER_USD.toString(), spreadBps: env.DEMO_SPREAD_BPS,
       usdMicro: quote.usdMicro.toString(), expiresAt: expiresAt.toISOString(),
-      collectionChannel: env.TEMBO_COLLECTION_CHANNEL ?? null,
-      canConfirm: temboConfigReady({ enabled: env.TEMBO_COLLECTIONS_ENABLED === "true", accountId: env.TEMBO_ACCOUNT_ID, secretKey: env.TEMBO_SECRET_KEY, baseUrl: env.TEMBO_BASE_URL,
-        channel: env.TEMBO_COLLECTION_CHANNEL, callbackUrl: env.TEMBO_COLLECTION_CALLBACK_URL, webhookToken: env.TEMBO_WEBHOOK_TOKEN }) && stellarSettlementConfigReady(),
+      collectionProvider: "Snippe",
+      canConfirm: env.SNIPPE_COLLECTIONS_ENABLED === "true" &&
+        Boolean(env.SNIPPE_API_KEY && env.SNIPPE_WEBHOOK_SECRET && env.SNIPPE_WEBHOOK_URL) &&
+        stellarSettlementConfigReady(),
     };
   } catch (error) {
     app.log.error({ err: error }, "Could not create deposit quote");
@@ -292,9 +348,8 @@ app.post("/api/deposits/confirm", async (request, reply) => {
   if (!session) return reply.code(401).send({ error: "Sign in to continue." });
   const parsed = depositConfirmSchema.safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: "Request a fresh deposit quote and try again." });
-  if (!temboConfigReady({ enabled: env.TEMBO_COLLECTIONS_ENABLED === "true", accountId: env.TEMBO_ACCOUNT_ID, secretKey: env.TEMBO_SECRET_KEY, baseUrl: env.TEMBO_BASE_URL,
-    channel: env.TEMBO_COLLECTION_CHANNEL, callbackUrl: env.TEMBO_COLLECTION_CALLBACK_URL, webhookToken: env.TEMBO_WEBHOOK_TOKEN })) {
-    return reply.code(503).send({ error: "Deposits are not enabled yet. Add Tembo account credentials, API URL, collection channel, HTTPS callback URL, and callback token to .env." });
+  if (env.SNIPPE_COLLECTIONS_ENABLED !== "true" || !env.SNIPPE_API_KEY || !env.SNIPPE_WEBHOOK_SECRET || !env.SNIPPE_WEBHOOK_URL) {
+    return reply.code(503).send({ error: "Snippe collection is disabled or not configured. Confirm your Snippe environment, then set the API key, webhook secret, public HTTPS webhook URL, and enable collection in .env." });
   }
   if (!stellarSettlementConfigReady()) {
     return reply.code(503).send({ error: "Deposits are not enabled until the TANDUSD issuer, treasury, and customer-wallet encryption settings are configured." });
@@ -318,7 +373,7 @@ app.post("/api/deposits/confirm", async (request, reply) => {
   });
   if (claim.count !== 1) return reply.code(409).send({ error: "This quote has expired or was already used. Request a new quote." });
 
-  const idempotencyKey = randomUUID();
+  const idempotencyKey = randomUUID().replaceAll("-", "").slice(0, 30);
   const providerReference = `TP-${idempotencyKey}`;
   const transaction = await prisma.transaction.create({ data: {
     userId: session.userId, kind: "DEPOSIT", status: "COLLECTION_PENDING", tzsAmount: BigInt(intent.amountTzs!),
@@ -329,25 +384,35 @@ app.post("/api/deposits/confirm", async (request, reply) => {
   try {
     const user = await prisma.user.findUnique({ where: { id: session.userId }, select: { id: true, displayName: true, phoneE164: true } });
     if (!user?.phoneE164) throw new Error("Your account needs a mobile number before it can request a collection.");
-    const callbackUrl = withTemboCallbackToken(env.TEMBO_COLLECTION_CALLBACK_URL!, env.TEMBO_WEBHOOK_TOKEN!);
-    const tembo = new TemboClient({ accountId: env.TEMBO_ACCOUNT_ID!, secretKey: env.TEMBO_SECRET_KEY!, baseUrl: env.TEMBO_BASE_URL!,
-      channel: env.TEMBO_COLLECTION_CHANNEL!, callbackUrl });
-    const collection = await tembo.createCollection({
-      amount: intent.amountTzs!, msisdn: user.phoneE164.replace(/^\+/, ""), idempotencyKey,
-      reference: providerReference, narration: `TandPay deposit ${transaction.id}`,
+    const [firstName = "TandPay", ...lastNames] = user.displayName.trim().split(/\s+/);
+    const snippe = new SnippeClient({ apiKey: env.SNIPPE_API_KEY!, baseUrl: env.SNIPPE_BASE_URL });
+    const collection = await snippe.createCollection({
+      amountTzs: intent.amountTzs!, phoneNumber: user.phoneE164,
+      firstName, lastName: lastNames.join(" ") || "Customer", email: `tandpay-${user.id}@example.test`,
+      idempotencyKey, webhookUrl: env.SNIPPE_WEBHOOK_URL!, metadata: { tandpayTransactionId: transaction.id },
     });
     await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: {
-      providerTransactionId: collection.id, providerStatus: collection.status,
-      providerUpdatedAt: collection.updatedAt ? new Date(collection.updatedAt) : new Date(),
+      providerReference: collection.reference, providerStatus: collection.status, providerUpdatedAt: new Date(),
     } });
+    const maskedPhone = `••••••${user.phoneE164.slice(-3)}`;
     return reply.code(201).send({
-      transactionId: transaction.id, reference: collection.reference, status: "COLLECTION_PENDING", provider: "Tembo",
-      message: "Payment request started. Follow the mobile-money prompt sent to your registered number.",
+      transactionId: transaction.id, reference: collection.reference, status: "COLLECTION_PENDING", provider: "Snippe",
+      network: "Mobile money", phoneHint: maskedPhone,
+      message: "Snippe accepted your payment request. Check your phone for the mobile-money prompt and approve it with your PIN. Your TandPay balance updates after Snippe verifies the payment and TANDUSD settles on Stellar testnet.",
     });
   } catch (error) {
-    await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: { status: "FAILED", providerStatus: "collection_request_failed" } });
-    app.log.error({ err: error, transactionId: transaction.id }, "Tembo collection request failed from dashboard");
-    return reply.code(502).send({ error: error instanceof Error && error.message.startsWith("Your account") ? error.message : "TandPay could not start the mobile-money request. No balance was credited." });
+    const snippeFailure = error instanceof SnippeError ? error : null;
+    const storedProviderStatus = snippeFailure
+      ? `collection_request_failed_http_${snippeFailure.status}${snippeFailure.providerCode ? `_${snippeFailure.providerCode}` : ""}`
+      : "collection_request_failed";
+    await prisma.transaction.updateMany({ where: { id: transaction.id, status: "COLLECTION_PENDING" }, data: { status: "FAILED", providerStatus: storedProviderStatus } });
+    app.log.error({ err: error, transactionId: transaction.id }, "Snippe collection request failed from dashboard");
+    const message = error instanceof Error && error.message.startsWith("Your account")
+      ? error.message
+      : snippeFailure
+        ? `Snippe rejected the request (HTTP ${snippeFailure.status}${snippeFailure.providerCode ? ` · ${snippeFailure.providerCode}` : ""}). No balance was credited.`
+        : "TandPay could not confirm that the Snippe request started. Check your phone and Snippe dashboard before trying again.";
+    return reply.code(502).send({ error: message });
   }
 });
 
@@ -481,7 +546,7 @@ app.get("/api/admin/overview", async (request, reply) => {
     ]);
     const liabilitiesMicro = walletTotals._sum.usdMicroBalance ?? 0n;
     const revenue = completedRevenueTransactions.reduce((totals, transaction) => {
-      const afterTandPayFee = transaction.tzsAmount - transaction.providerFeeTzs - transaction.tandpayFeeTzs;
+      const afterTandPayFee = transaction.tzsAmount - transaction.tandpayFeeTzs;
       const creditedAtMarketRateTzs = transaction.usdMicro * transaction.rateTzsPerUsd / 1_000_000n;
       const spreadRevenueTzs = transaction.spreadBps > 0 ? (afterTandPayFee - creditedAtMarketRateTzs > 0n ? afterTandPayFee - creditedAtMarketRateTzs : 0n) : 0n;
       totals.tandpayFeesTzs += transaction.tandpayFeeTzs;
@@ -513,7 +578,7 @@ app.get("/api/admin/overview", async (request, reply) => {
         let expectedUsdMicro: bigint | null = null;
         let effectiveRateTzsPerUsd: bigint | null = null;
         try {
-          const quote = quoteTzsToUsd({ tzsAmount: tx.tzsAmount, marketRateTzsPerUsd: tx.rateTzsPerUsd, spreadBps: tx.spreadBps, feeTzs: tx.feeTzs });
+          const quote = quoteTzsToUsd({ tzsAmount: tx.tzsAmount, marketRateTzsPerUsd: tx.rateTzsPerUsd, spreadBps: tx.spreadBps, feeTzs: tx.tandpayFeeTzs });
           expectedUsdMicro = quote.usdMicro;
           effectiveRateTzsPerUsd = quote.effectiveRateTzsPerUsd;
         } catch { /* Invalid stored quote data is reported as a reconciliation mismatch below. */ }
@@ -527,7 +592,7 @@ app.get("/api/admin/overview", async (request, reply) => {
           ? providerMatches && quoteMatches && ledgerMatches && stellarMatches ? "RECONCILED" : "MISMATCH"
           : terminalFailure ? "NOT_SETTLED" : "PENDING";
         const issues = [
-          ...(tx.status === "COMPLETED" && !providerMatches ? ["Tembo completion status is missing or unexpected"] : []),
+          ...(tx.status === "COMPLETED" && !providerMatches ? ["Provider completion status is missing or unexpected"] : []),
           ...(tx.status === "COMPLETED" && !quoteMatches ? ["Credited USD does not match the saved rate and fee"] : []),
           ...(tx.status === "COMPLETED" && !ledgerMatches ? ["USD ledger entry is missing or differs from the transaction"] : []),
           ...(tx.status === "COMPLETED" && !stellarMatches ? ["Confirmed TANDUSD transaction hash or confirmation time is missing"] : []),
@@ -635,13 +700,15 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
         }
         const command = messageText?.trim().toUpperCase() ?? "";
         if (!messageText) {
-          responseText = "I can currently read text messages. Send HELP, BALANCE, or DEPOSIT 10000 to continue.";
+          responseText = "I can currently read text messages. Send HELP or BALANCE, or use Add money in the TandPay dashboard.";
         } else if (["HELP", "MAMBO", "START"].includes(command)) {
-          responseText = `Hi ${user.displayName}! Try BALANCE to view your TandPay USD balance, or DEPOSIT 10000 to request a TZS collection. You will review and confirm before anything is collected. Reply NO to cancel.`;
+          responseText = `Hi ${user.displayName}! Try BALANCE to view your TandPay USD balance. For deposits, use Add money in the TandPay dashboard while WhatsApp collections are paused.`;
         } else if (["BALANCE", "SALIO"].includes(command)) {
           const micro = user.wallet?.usdMicroBalance ?? 0n;
           const cents = micro / 10_000n;
           responseText = `Your TandPay balance is $${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")} USD. It is settled as demo TANDUSD on Stellar testnet and has no real monetary value.`;
+        } else if (["YES", "Y", "NDIO", "NDIYO"].includes(command) && !env.WHATSAPP_DEPOSITS_ENABLED) {
+          responseText = "WhatsApp deposits are paused while TandPay tests Snippe. Use Add money in the dashboard; no payment was requested by this message.";
         } else if (/^(YES|Y|NDIO|NDIYO|NO|N|HAPANA)$/i.test(command)) {
           const pending = await prisma.pendingAction.findFirst({
             where: { userId: user.id, confirmedAt: null, expiresAt: { gt: new Date() } },
@@ -715,7 +782,9 @@ app.post("/webhooks/whatsapp", async (request, reply) => {
         } else {
           const intent = parseWhatsAppDepositCommand(messageText);
           if (!intent) {
-            responseText = "Try BALANCE, HELP, or DEPOSIT 10000. TandPay will ask you to confirm before starting a collection.";
+            responseText = "Try BALANCE or HELP. Use Add money in the TandPay dashboard to request a deposit.";
+          } else if (!env.WHATSAPP_DEPOSITS_ENABLED) {
+            responseText = "WhatsApp deposit requests are paused while TandPay tests Snippe. Use Add money in the dashboard; no payment was requested.";
           } else if (!user.whatsappVerifiedAt) {
             responseText = "This WhatsApp number is not verified on the account yet. We cannot start a collection until ownership is verified.";
           } else {
@@ -891,8 +960,8 @@ const fmtUsd=m=>'$'+(Number(BigInt(m)/10000n)/100).toLocaleString('en-US',{minim
 const fmtTzs=m=>Number(BigInt(m)).toLocaleString('en-US')+' TZS';
 const fmtUsdc=v=>v===null?'Unavailable':Number(v).toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1});
 function table(headers,rows){if(!rows.length)return '<div class="empty">No records yet.</div>';return '<table><thead><tr>'+headers.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>'}
-const metricIcons=['<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3"/><path d="M3.5 20c.5-3.1 2.4-5 5.5-5s5 1.9 5.5 5M16 5.5a3 3 0 0 1 0 5.5m1 4c2 .6 3.2 2.1 3.5 4.5"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h15m0 0-3-3m3 3-3 3M20 16H5m0 0 3 3m-3-3 3-3"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h5"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18m5-13c0-1.7-2.2-3-5-3S7 6.3 7 8s2.2 3 5 3 5 1.3 5 3-2.2 3-5 3-5-1.3-5-3"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19h16M6 16l4-5 3 2 5-7"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18m-9-9c3 3.5 3 14.5 0 18m0-18c-3 3.5-3 14.5 0 18"/></svg>'];async function load(){const error=document.getElementById('error');error.textContent='';try{const r=await fetch('/api/admin/overview');if(r.status===401){location.assign('/admin/login');return}const d=await r.json();if(!r.ok)throw new Error(d.error||'Could not load admin data.');const m=d.metrics;const treasuryClass=d.treasury.coverageStatus==='BACKED'?'ok':d.treasury.coverageStatus==='SHORTFALL'?'failed':'pending';const treasuryLabel=d.treasury.coverageStatus==='BACKED'?'Backing sufficient':d.treasury.coverageStatus==='SHORTFALL'?'Backing shortfall':'Status unavailable';document.getElementById('treasuryBadge').className='finance-tag '+treasuryClass;document.getElementById('treasuryBadge').textContent=treasuryLabel;document.getElementById('treasuryInfo').innerHTML='<div class="treasury-layout"><div class="treasury-amount"><span>On-chain treasury USDC</span><strong>'+esc(fmtUsdc(d.treasury.usdcBalance))+'</strong><small>Stellar testnet</small></div><div class="treasury-details"><div class="treasury-detail"><span>Customer liabilities</span><strong>'+esc(fmtUsd(m.customerLiabilitiesMicro))+'</strong></div><div class="treasury-detail"><span>Available after liabilities</span><strong>'+(d.treasury.availableUsdcMicro===null?'Unavailable':esc(fmtUsd(d.treasury.availableUsdcMicro)))+'</strong></div><div class="treasury-detail treasury-address"><span>Treasury address</span><code>'+esc(d.treasury.publicKey||'Not configured')+'</code></div></div></div>'+(d.treasury.error?'<div class="treasury-error">'+esc(d.treasury.error)+'</div>':'')+'<p class="treasury-foot">Customer USD credits are internal ledger entries. Treasury USDC is a shared testnet backing indicator; no individual on-chain transfer is sent. TandPay has no Tembo settlement balance feed in this prototype.</p>';document.getElementById('metrics').innerHTML=[['Customers',m.userCount],['Transactions',m.transactionCount],['Pending',m.pendingCount],['Failed / expired',m.failedCount],['Completed TZS collections',fmtTzs(m.completedTzs)],['USD credited',fmtUsd(m.completedUsdMicro)],['Customer liabilities',fmtUsd(m.customerLiabilitiesMicro)],['Treasury USDC',fmtUsdc(d.treasury.usdcBalance)],['Gross TandPay revenue',fmtTzs(m.grossRevenueTzs)]].map(([a,b],i)=>'<article class="metric"><div class="metric-head"><span>'+esc(a)+'</span><span class="metric-icon" aria-hidden="true">'+metricIcons[i%metricIcons.length]+'</span></div><strong>'+esc(b)+'</strong></article>').join('');document.getElementById('revenueInfo').innerHTML='<div class="finance-primary"><div><span class="finance-primary-label">Estimated gross TandPay earnings</span><strong>'+esc(fmtTzs(m.grossRevenueTzs))+'</strong><small>From completed deposits ? before operating costs</small></div><span class="finance-primary-icon" aria-hidden="true">?</span></div><div class="finance-breakdown"><div class="finance-stat"><span>Fixed TandPay fees</span><strong>'+esc(fmtTzs(m.tandpayFeesTzs))+'</strong></div><div class="finance-stat"><span>Estimated rate spread</span><strong>'+esc(fmtTzs(m.spreadRevenueTzs))+'</strong></div><div class="finance-stat"><span>Tembo provider fees <small>(not reported)</small></span><strong>'+(m.providerFeesTzs===null?'Not reported':esc(fmtTzs(m.providerFeesTzs)))+'</strong></div></div><div class="finance-note"><strong>Current customer quote</strong> ? 1 USD = '+esc(Number(m.pricing.marketRateTzsPerUsd).toLocaleString('en-US'))+' TZS market rate ? '+esc(m.pricing.spreadBps)+' bps TandPay spread ? '+esc(fmtTzs(m.pricing.fixedFeeTzs))+' fixed TandPay fee per deposit. Revenue is recorded only when a deposit completes.</div>';document.getElementById('transactionTable').innerHTML=table(['Created','Customer','Mobile','Type','Status','TZS','USD credited','Fee','Tembo ref'],d.transactions.map(t=>'<tr><td>'+esc(new Date(t.createdAt).toLocaleString())+'</td><td>'+esc(t.customer)+'<small>'+esc(t.accountNumber)+'</small></td><td>'+esc(t.phone)+'</td><td>'+esc(t.kind)+'</td><td class="status '+(/FAILED|EXPIRED/.test(t.status)?'failed':/PENDING|PAID|DEBITED/.test(t.status)?'pending':'ok')+'">'+esc(t.status)+'</td><td>'+esc(fmtTzs(t.tzsAmount))+'</td><td>'+esc(fmtUsd(t.usdMicro))+'</td><td>'+esc(fmtTzs(t.feeTzs))+'</td><td>'+esc(t.providerReference)+'</td></tr>'));
-const reconciliation=d.reconciliation||[];const recCounts={RECONCILED:0,MISMATCH:0,PENDING:0,NOT_SETTLED:0};reconciliation.forEach(x=>recCounts[x.reconciliationStatus]=(recCounts[x.reconciliationStatus]||0)+1);document.getElementById('reconciliationSummary').textContent=recCounts.RECONCILED+' reconciled · '+recCounts.MISMATCH+' mismatches · '+recCounts.PENDING+' pending · '+recCounts.NOT_SETTLED+' failed/expired · latest '+reconciliation.length+' deposits shown.';document.getElementById('reconciliationTable').innerHTML=table(['Created','Customer','Tembo ref / status','Collection','Fee','Saved effective rate','Expected USD','Ledger USD','Reconciliation'],reconciliation.map(x=>{const state=x.reconciliationStatus;const cls=state==='RECONCILED'?'ok':state==='MISMATCH'?'failed':'pending';const expected=x.expectedUsdMicro===null?'—':fmtUsd(x.expectedUsdMicro);const ledger=x.ledgerUsdMicro===null?'—':fmtUsd(x.ledgerUsdMicro);const rate=x.effectiveRateTzsPerUsd?'1 USD = '+esc(x.effectiveRateTzsPerUsd)+' TZS':'Unavailable';const details=x.issues.length?x.issues.join('; '):state==='RECONCILED'?'Tembo, quote and ledger agree':state==='PENDING'?'Awaiting verified payment completion':state==='NOT_SETTLED'?'Payment did not complete':'Review required';return '<tr><td>'+esc(new Date(x.createdAt).toLocaleString())+'</td><td>'+esc(x.customer)+'<small>'+esc(x.accountNumber)+'</small></td><td>'+esc(x.providerReference)+'<small>'+esc(x.providerStatus||'No provider status')+'</small></td><td>'+esc(fmtTzs(x.tzsAmount))+'</td><td>'+esc(fmtTzs(x.feeTzs))+'</td><td>'+rate+'<small>Market '+esc(x.marketRateTzsPerUsd)+' · spread '+esc(x.spreadBps)+' bps</small></td><td>'+esc(expected)+'</td><td>'+esc(ledger)+'</td><td class="'+cls+'">'+esc(state.replace('_',' '))+'<small>'+esc(details)+'</small></td></tr>'}));document.getElementById('users').innerHTML=table(['Account','Name','Mobile','Phone verified','WhatsApp verified','Created'],d.users.map(u=>'<tr><td>'+esc(u.accountNumber)+'</td><td>'+esc(u.displayName)+'</td><td>'+esc(u.phone)+'</td><td>'+ (u.phoneVerified?'Yes':'No')+'</td><td>'+ (u.whatsappVerified?'Yes':'No')+'</td><td>'+esc(new Date(u.createdAt).toLocaleString())+'</td></tr>'));
+const metricIcons=['<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3"/><path d="M3.5 20c.5-3.1 2.4-5 5.5-5s5 1.9 5.5 5M16 5.5a3 3 0 0 1 0 5.5m1 4c2 .6 3.2 2.1 3.5 4.5"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h15m0 0-3-3m3 3-3 3M20 16H5m0 0 3 3m-3-3 3-3"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h5"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18m5-13c0-1.7-2.2-3-5-3S7 6.3 7 8s2.2 3 5 3 5 1.3 5 3-2.2 3-5 3-5-1.3-5-3"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19h16M6 16l4-5 3 2 5-7"/></svg>','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18m-9-9c3 3.5 3 14.5 0 18m0-18c-3 3.5-3 14.5 0 18"/></svg>'];async function load(){const error=document.getElementById('error');error.textContent='';try{const r=await fetch('/api/admin/overview');if(r.status===401){location.assign('/admin/login');return}const d=await r.json();if(!r.ok)throw new Error(d.error||'Could not load admin data.');const m=d.metrics;const treasuryClass=d.treasury.coverageStatus==='BACKED'?'ok':d.treasury.coverageStatus==='SHORTFALL'?'failed':'pending';const treasuryLabel=d.treasury.coverageStatus==='BACKED'?'Backing sufficient':d.treasury.coverageStatus==='SHORTFALL'?'Backing shortfall':'Status unavailable';document.getElementById('treasuryBadge').className='finance-tag '+treasuryClass;document.getElementById('treasuryBadge').textContent=treasuryLabel;document.getElementById('treasuryInfo').innerHTML='<div class="treasury-layout"><div class="treasury-amount"><span>On-chain treasury USDC</span><strong>'+esc(fmtUsdc(d.treasury.usdcBalance))+'</strong><small>Stellar testnet</small></div><div class="treasury-details"><div class="treasury-detail"><span>Customer liabilities</span><strong>'+esc(fmtUsd(m.customerLiabilitiesMicro))+'</strong></div><div class="treasury-detail"><span>Available after liabilities</span><strong>'+(d.treasury.availableUsdcMicro===null?'Unavailable':esc(fmtUsd(d.treasury.availableUsdcMicro)))+'</strong></div><div class="treasury-detail treasury-address"><span>Treasury address</span><code>'+esc(d.treasury.publicKey||'Not configured')+'</code></div></div></div>'+(d.treasury.error?'<div class="treasury-error">'+esc(d.treasury.error)+'</div>':'')+'<p class="treasury-foot">Customer USD credits are internal ledger entries. Treasury USDC is a shared testnet backing indicator; no individual on-chain transfer is sent. Settlement balance feed is not available from the provider in this prototype.</p>';document.getElementById('metrics').innerHTML=[['Customers',m.userCount],['Transactions',m.transactionCount],['Pending',m.pendingCount],['Failed / expired',m.failedCount],['Completed TZS collections',fmtTzs(m.completedTzs)],['USD credited',fmtUsd(m.completedUsdMicro)],['Customer liabilities',fmtUsd(m.customerLiabilitiesMicro)],['Treasury USDC',fmtUsdc(d.treasury.usdcBalance)],['Gross TandPay revenue',fmtTzs(m.grossRevenueTzs)]].map(([a,b],i)=>'<article class="metric"><div class="metric-head"><span>'+esc(a)+'</span><span class="metric-icon" aria-hidden="true">'+metricIcons[i%metricIcons.length]+'</span></div><strong>'+esc(b)+'</strong></article>').join('');document.getElementById('revenueInfo').innerHTML='<div class="finance-primary"><div><span class="finance-primary-label">Estimated gross TandPay earnings</span><strong>'+esc(fmtTzs(m.grossRevenueTzs))+'</strong><small>From completed deposits ? before operating costs</small></div><span class="finance-primary-icon" aria-hidden="true">?</span></div><div class="finance-breakdown"><div class="finance-stat"><span>Fixed TandPay fees</span><strong>'+esc(fmtTzs(m.tandpayFeesTzs))+'</strong></div><div class="finance-stat"><span>Estimated rate spread</span><strong>'+esc(fmtTzs(m.spreadRevenueTzs))+'</strong></div><div class="finance-stat"><span>Provider fees</span><strong>'+(m.providerFeesTzs===null?'Not reported':esc(fmtTzs(m.providerFeesTzs)))+'</strong></div></div><div class="finance-note"><strong>Current customer quote</strong> ? 1 USD = '+esc(Number(m.pricing.marketRateTzsPerUsd).toLocaleString('en-US'))+' TZS market rate ? '+esc(m.pricing.spreadBps)+' bps TandPay spread ? '+esc(fmtTzs(m.pricing.fixedFeeTzs))+' fixed TandPay fee per deposit. Revenue is recorded only when a deposit completes.</div>';document.getElementById('transactionTable').innerHTML=table(['Created','Customer','Mobile','Type','Status','TZS','USD credited','Fee','Provider ref'],d.transactions.map(t=>'<tr><td>'+esc(new Date(t.createdAt).toLocaleString())+'</td><td>'+esc(t.customer)+'<small>'+esc(t.accountNumber)+'</small></td><td>'+esc(t.phone)+'</td><td>'+esc(t.kind)+'</td><td class="status '+(/FAILED|EXPIRED/.test(t.status)?'failed':/PENDING|PAID|DEBITED/.test(t.status)?'pending':'ok')+'">'+esc(t.status)+'</td><td>'+esc(fmtTzs(t.tzsAmount))+'</td><td>'+esc(fmtUsd(t.usdMicro))+'</td><td>'+esc(fmtTzs(t.feeTzs))+'</td><td>'+esc(t.providerReference)+'</td></tr>'));
+const reconciliation=d.reconciliation||[];const recCounts={RECONCILED:0,MISMATCH:0,PENDING:0,NOT_SETTLED:0};reconciliation.forEach(x=>recCounts[x.reconciliationStatus]=(recCounts[x.reconciliationStatus]||0)+1);document.getElementById('reconciliationSummary').textContent=recCounts.RECONCILED+' reconciled · '+recCounts.MISMATCH+' mismatches · '+recCounts.PENDING+' pending · '+recCounts.NOT_SETTLED+' failed/expired · latest '+reconciliation.length+' deposits shown.';document.getElementById('reconciliationTable').innerHTML=table(['Created','Customer','Provider ref / status','Collection','Fee','Saved effective rate','Expected USD','Ledger USD','Reconciliation'],reconciliation.map(x=>{const state=x.reconciliationStatus;const cls=state==='RECONCILED'?'ok':state==='MISMATCH'?'failed':'pending';const expected=x.expectedUsdMicro===null?'—':fmtUsd(x.expectedUsdMicro);const ledger=x.ledgerUsdMicro===null?'—':fmtUsd(x.ledgerUsdMicro);const rate=x.effectiveRateTzsPerUsd?'1 USD = '+esc(x.effectiveRateTzsPerUsd)+' TZS':'Unavailable';const details=x.issues.length?x.issues.join('; '):state==='RECONCILED'?'Provider, quote and ledger agree':state==='PENDING'?'Awaiting verified payment completion':state==='NOT_SETTLED'?'Payment did not complete':'Review required';return '<tr><td>'+esc(new Date(x.createdAt).toLocaleString())+'</td><td>'+esc(x.customer)+'<small>'+esc(x.accountNumber)+'</small></td><td>'+esc(x.providerReference)+'<small>'+esc(x.providerStatus||'No provider status')+'</small></td><td>'+esc(fmtTzs(x.tzsAmount))+'</td><td>'+esc(fmtTzs(x.feeTzs))+'</td><td>'+rate+'<small>Market '+esc(x.marketRateTzsPerUsd)+' · spread '+esc(x.spreadBps)+' bps</small></td><td>'+esc(expected)+'</td><td>'+esc(ledger)+'</td><td class="'+cls+'">'+esc(state.replace('_',' '))+'<small>'+esc(details)+'</small></td></tr>'}));document.getElementById('users').innerHTML=table(['Account','Name','Mobile','Phone verified','WhatsApp verified','Created'],d.users.map(u=>'<tr><td>'+esc(u.accountNumber)+'</td><td>'+esc(u.displayName)+'</td><td>'+esc(u.phone)+'</td><td>'+ (u.phoneVerified?'Yes':'No')+'</td><td>'+ (u.whatsappVerified?'Yes':'No')+'</td><td>'+esc(new Date(u.createdAt).toLocaleString())+'</td></tr>'));
 document.getElementById('webhookTable').innerHTML='<p class="intro">'+esc(m.webhookCount)+' total events · '+esc(m.pendingWebhookCount)+' unprocessed</p>'+table(['Received','Provider','Event ID','Processed'],d.webhooks.map(w=>'<tr><td>'+esc(new Date(w.receivedAt).toLocaleString())+'</td><td>'+esc(w.provider)+'</td><td>'+esc(w.providerEventId)+'</td><td class="'+(w.processedAt?'ok':'unprocessed')+'">'+(w.processedAt?esc(new Date(w.processedAt).toLocaleString()):'Needs review')+'</td></tr>'));
 document.getElementById('flagTable').innerHTML=table(['Created','Transaction','Code','Details'],d.riskFlags.map(f=>'<tr><td>'+esc(new Date(f.createdAt).toLocaleString())+'</td><td>'+esc(f.transactionId)+'</td><td class="pending">'+esc(f.code)+'</td><td>'+esc(f.explanation)+'</td></tr>'));
 }catch(e){error.textContent=e.message}}document.getElementById('adminSidebarToggle').addEventListener('click',()=>{const shell=document.getElementById('adminShell');if(window.matchMedia('(max-width: 650px)').matches)shell.classList.toggle('mobile-open');else{shell.classList.toggle('collapsed');localStorage.setItem('tandpayAdminSidebarCollapsed',String(shell.classList.contains('collapsed')))}});if(localStorage.getItem('tandpayAdminSidebarCollapsed')==='true')document.getElementById('adminShell').classList.add('collapsed');const adminNavLinks=[...document.querySelectorAll('.admin-nav a')];function showAdminPage(page,writeHash=true){if(!adminNavLinks.some(link=>link.hash==='#'+page))page='overview';const shell=document.getElementById('adminShell');shell.dataset.page=page;adminNavLinks.forEach(link=>{const active=link.hash==='#'+page;link.classList.toggle('active',active);if(active)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current')});shell.classList.remove('mobile-open');window.scrollTo({top:0,behavior:'smooth'});if(writeHash)history.replaceState(null,'','#'+page)}adminNavLinks.forEach(link=>link.addEventListener('click',event=>{event.preventDefault();showAdminPage(link.hash.slice(1))}));showAdminPage(location.hash.slice(1),false);document.getElementById('refresh').addEventListener('click',load);document.getElementById('logout').addEventListener('click',async()=>{await fetch('/api/admin/logout',{method:'POST'});location.assign('/admin/login')});load();</script></body></html>`;
@@ -918,7 +987,7 @@ const dashboardHtml = `<!doctype html>
   <style>.shell[data-page="overview"] [data-user-views]:not([data-user-views~="overview"]),.shell[data-page="transactions"] [data-user-views]:not([data-user-views~="transactions"]),.shell[data-page="wallet"] [data-user-views]:not([data-user-views~="wallet"]),.shell[data-page="exchange-rate"] [data-user-views]:not([data-user-views~="exchange-rate"]){display:none!important}.shell[data-page="transactions"] .activity,.shell[data-page="exchange-rate"] .rate-card{grid-column:1/-1}</style>
 
   <style>
-    .deposit-dialog{width:min(94vw,470px);max-height:90vh;overflow:auto;border:1px solid var(--line);border-radius:16px;padding:24px;background:#fff;color:var(--ink);box-shadow:0 24px 80px #14291f35}.deposit-dialog::backdrop{background:#172a2566;backdrop-filter:blur(2px)}.deposit-dialog-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}.deposit-dialog-head .eyebrow{font-size:10px}.deposit-dialog h2{font-size:22px;letter-spacing:-.5px;margin:0}.deposit-close{width:32px;height:32px;border:1px solid var(--line);border-radius:9px;background:#fff;font-size:20px;line-height:1;cursor:pointer}.deposit-copy{font-size:12px;line-height:1.6;color:var(--muted);margin:10px 0 20px}.deposit-label{display:block;font-weight:650;font-size:12px;margin-bottom:7px}.deposit-input-wrap{height:46px;display:flex;align-items:center;gap:10px;padding:0 12px;border:1px solid var(--line);border-radius:9px}.deposit-input-wrap span{font-size:11px;color:var(--muted);font-weight:650}.deposit-input-wrap input{min-width:0;width:100%;height:100%;border:0;outline:0;font:inherit;color:var(--ink);background:transparent}.deposit-hint{display:block;color:var(--muted);font-size:10px;margin-top:6px}.deposit-primary,.deposit-secondary{min-height:42px;border-radius:9px;padding:0 14px;font-size:12px;font-weight:650;cursor:pointer}.deposit-primary{border:1px solid var(--green);background:var(--green);color:white}.deposit-primary:disabled{opacity:.5;cursor:not-allowed}.deposit-dialog form>.deposit-primary{width:100%;margin-top:17px}.quote-panel{border-top:1px solid var(--line);margin-top:20px;padding-top:17px}.quote-panel h3{font-size:14px;margin:0 0 11px}.quote-row{display:flex;justify-content:space-between;gap:15px;padding:9px 0;border-bottom:1px solid #f0f2ef;font-size:12px}.quote-row span{color:var(--muted)}.quote-row strong{text-align:right}.quote-total{font-size:14px;color:var(--green)}.quote-total span{color:var(--ink)}.quote-footnote{font-size:10px;line-height:1.6;color:var(--muted);margin:12px 0}.quote-feedback{min-height:18px;color:var(--amber);font-size:11px;line-height:1.5;margin:8px 0}.deposit-dialog-actions{display:flex;justify-content:flex-end;gap:8px}.deposit-secondary{border:1px solid var(--line);background:#fff}.status.pending{background:var(--amber-bg);color:var(--amber)}.status.failed{background:var(--red-bg);color:var(--red)}
+    .deposit-dialog{width:min(94vw,500px);max-height:88vh;overflow:auto;border:1px solid var(--line);border-radius:20px;padding:26px;background:#fff;color:var(--ink);box-shadow:0 24px 80px #14291f35}.deposit-dialog::backdrop{background:#172a2566;backdrop-filter:blur(3px)}.deposit-dialog-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}.deposit-dialog-head .eyebrow{font-size:10px}.deposit-dialog h2{font-size:22px;letter-spacing:-.5px;margin:0}.deposit-close{width:36px;height:36px;border:1px solid var(--line);border-radius:10px;background:#fff;font-size:20px;line-height:1;cursor:pointer}.deposit-copy{font-size:12px;line-height:1.6;color:var(--muted);margin:10px 0 20px}.deposit-label{display:block;font-weight:650;font-size:12px;margin-bottom:7px}.deposit-input-wrap{height:46px;display:flex;align-items:center;gap:10px;padding:0 12px;border:1px solid var(--line);border-radius:9px}.deposit-input-wrap span{font-size:11px;color:var(--muted);font-weight:650}.deposit-input-wrap input{min-width:0;width:100%;height:100%;border:0;outline:0;font:inherit;color:var(--ink);background:transparent}.deposit-hint{display:block;color:var(--muted);font-size:10px;margin-top:6px}.deposit-primary,.deposit-secondary{min-height:42px;border-radius:10px;padding:0 16px;font-size:12px;font-weight:650;cursor:pointer}.deposit-primary{border:1px solid var(--green);background:var(--green);color:white}.deposit-primary:disabled{opacity:.5;cursor:not-allowed}.deposit-dialog form>.deposit-primary{width:100%;margin-top:17px}.quote-panel{border-top:1px solid var(--line);margin-top:20px;padding-top:17px}.quote-panel h3{font-size:14px;margin:0 0 11px}.quote-row{display:flex;justify-content:space-between;gap:15px;padding:9px 0;border-bottom:1px solid #f0f2ef;font-size:12px}.quote-row span{color:var(--muted)}.quote-row strong{text-align:right}.quote-total{font-size:14px;color:var(--green)}.quote-total span{color:var(--ink)}.quote-footnote{font-size:10px;line-height:1.6;color:var(--muted);margin:12px 0}.quote-feedback{min-height:18px;color:var(--amber);font-size:11px;line-height:1.5;margin:8px 0}.deposit-dialog-actions{display:flex;justify-content:flex-end;gap:8px}.deposit-secondary{border:1px solid var(--line);background:#fff}.deposit-success{padding:14px 2px 0}.success-mark{width:52px;height:52px;display:grid;place-items:center;border-radius:16px;background:var(--soft);color:var(--green);margin-bottom:18px}.success-mark svg{width:25px;height:25px}.success-kicker{font-size:10px;font-weight:700;letter-spacing:.1em;color:var(--green);margin:0 0 7px}.deposit-success h3{font-size:23px;line-height:1.2;letter-spacing:-.5px;margin:0}.success-intro{font-size:13px;line-height:1.65;color:var(--muted);margin:9px 0 19px}.success-status{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;background:#fff8e9;border:1px solid #f4e5c4;border-radius:12px;margin-bottom:14px}.success-status span{font-size:12px;color:#72541c}.success-status strong{font-size:11px;color:#72541c;background:#ffefc8;padding:5px 9px;border-radius:999px}.success-details{border:1px solid var(--line);border-radius:13px;padding:2px 14px}.success-detail{display:flex;justify-content:space-between;align-items:center;gap:14px;min-height:44px;border-bottom:1px solid #f0f2ef;font-size:12px}.success-detail:last-child{border-bottom:0}.success-detail>span{color:var(--muted)}.success-detail>strong{text-align:right}.success-reference{display:flex;align-items:center;gap:8px;max-width:68%}.success-reference code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}.copy-reference{border:0;background:var(--soft);color:var(--green);font:inherit;font-size:10px;font-weight:700;padding:6px 9px;border-radius:7px;cursor:pointer}.success-note{font-size:11px;line-height:1.55;color:var(--muted);margin:14px 0 20px}.success-actions{display:flex;justify-content:flex-end}.status.pending{background:var(--amber-bg);color:var(--amber)}.status.failed{background:var(--red-bg);color:var(--red)}
   </style>
   <style>
     :root{color-scheme:light;--ink:#172a25;--muted:#72807a;--line:#e8ece8;--paper:#fff;--canvas:#f6f7f4;--green:#126b50;--soft:#e8f4ee;--amber:#a15c16;--amber-bg:#fff5e8;--red:#b44646;--red-bg:#fff0ed;--shadow:0 10px 35px #1b35230b}
@@ -1042,13 +1111,28 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid rgba(
     <section class="quote-panel" id="quotePanel" hidden aria-live="polite">
       <h3>Review your deposit</h3>
       <div class="quote-row"><span>You will pay</span><strong id="quoteAmount"></strong></div>
-      <div class="quote-row"><span>Mobile-money network</span><strong id="quoteChannel">Configured network</strong></div>
+      <div class="quote-row"><span>Collection provider</span><strong id="quoteChannel">Snippe</strong></div>
       <div class="quote-row"><span>TandPay fee</span><strong id="quoteFee"></strong></div>
       <div class="quote-row"><span>Agreed rate</span><strong id="quoteRate"></strong></div>
       <div class="quote-row quote-total"><span>Estimated USD balance</span><strong id="quoteUsd"></strong></div>
-      <p class="quote-footnote" id="quoteFootnote">Tembo will send a payment prompt to the registered number. The demo USD balance updates only after Tembo collection and TANDUSD settlement on Stellar testnet both confirm.</p>
+      <p class="quote-footnote" id="quoteFootnote">Snippe will send a payment prompt to your registered mobile number. The demo USD balance updates only after Snippe collection and TANDUSD settlement on Stellar testnet both confirm.</p>
       <p class="quote-feedback" id="quoteFeedback" role="status" aria-live="polite"></p>
-      <div class="deposit-dialog-actions"><button class="deposit-secondary" id="editDeposit" type="button">Change amount</button><button class="deposit-primary" id="confirmDeposit" type="button" disabled>Confirm and request payment</button></div>
+      <div class="deposit-dialog-actions"><button class="deposit-secondary" id="editDeposit" type="button">Change amount</button><button class="deposit-primary" id="confirmDeposit" type="button" disabled>Confirm and send prompt</button></div>
+    </section>
+    <section class="deposit-success" id="depositSuccess" aria-live="polite" hidden>
+      <div class="success-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg></div>
+      <p class="success-kicker">MOBILE MONEY REQUEST</p>
+      <h3>Prompt sent to your phone</h3>
+      <p class="success-intro">Approve the USSD prompt on your phone with your mobile-money PIN. Your balance will update after Snippe confirms the payment and TANDUSD settles on Stellar testnet.</p>
+      <div class="success-status"><span>Waiting for your approval</span><strong>Pending</strong></div>
+      <div class="success-details">
+        <div class="success-detail"><span>Amount to pay</span><strong id="successAmount"></strong></div>
+        <div class="success-detail"><span>Estimated USD balance</span><strong id="successCredit"></strong></div>
+        <div class="success-detail"><span>Prompt sent to</span><strong id="successPhone"></strong></div>
+        <div class="success-detail"><span>Reference</span><div class="success-reference"><code id="successReference"></code><button class="copy-reference" id="copyDepositReference" type="button">Copy</button></div></div>
+      </div>
+      <p class="success-note">The deposit is not complete yet. Keep the reference if you need help, and avoid starting another request for this payment.</p>
+      <div class="success-actions"><button class="deposit-primary" id="finishDeposit" type="button">Done</button></div>
     </section>
   </dialog>
 
@@ -1118,17 +1202,38 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid rgba(
     const toast = document.getElementById('toast'); let toastTimer;
     const depositDialog = document.getElementById('depositDialog');
     let activeQuote = null;
+    let collectionStarted = false;
     const depositFeedback = document.getElementById('quoteFeedback');
     document.getElementById('openDeposit').addEventListener('click', () => {
       activeQuote = null;
+      collectionStarted = false;
+      document.getElementById('depositForm').hidden = false;
       document.getElementById('quotePanel').hidden = true;
+      document.getElementById('depositSuccess').hidden = true;
+      document.getElementById('depositTitle').textContent = 'Request a deposit';
       document.getElementById('depositAmount').value = '';
       document.getElementById('confirmDeposit').disabled = true;
+      document.getElementById('confirmDeposit').textContent = 'Confirm and send prompt';
+      document.getElementById('editDeposit').textContent = 'Change amount';
+      depositFeedback.classList.remove('success');
       depositFeedback.textContent = '';
+      document.getElementById('copyDepositReference').textContent = 'Copy';
       depositDialog.showModal();
     });
     document.getElementById('closeDeposit').addEventListener('click', () => depositDialog.close());
+    document.getElementById('finishDeposit').addEventListener('click', () => depositDialog.close());
+    document.getElementById('copyDepositReference').addEventListener('click', async () => {
+      const reference = document.getElementById('successReference').textContent;
+      try {
+        await navigator.clipboard.writeText(reference);
+        document.getElementById('copyDepositReference').textContent = 'Copied';
+      } catch {
+        toast.textContent = 'Payment reference: ' + reference; toast.classList.add('show'); clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toast.classList.remove('show'), 4000);
+      }
+    });
     document.getElementById('editDeposit').addEventListener('click', () => {
+      if (collectionStarted) { depositDialog.close(); return; }
       activeQuote = null;
       document.getElementById('quotePanel').hidden = true;
       document.getElementById('confirmDeposit').disabled = true;
@@ -1145,16 +1250,16 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid rgba(
         if (!response.ok) throw new Error(quote.error || 'Could not prepare a deposit quote.');
         activeQuote = quote;
         document.getElementById('quoteAmount').textContent = tzs(quote.amountTzs);
-        document.getElementById('quoteChannel').textContent = quote.collectionChannel ? quote.collectionChannel.replace(/^TZ-/, '').replace(/-C2B$/, '') : 'Not configured';
+        document.getElementById('quoteChannel').textContent = quote.collectionProvider || 'Snippe';
         document.getElementById('quoteFee').textContent = tzs(quote.feeTzs);
         const rate = Number(quote.rateTzsPerUsd).toLocaleString('en-US');
         document.getElementById('quoteRate').textContent = '1 USD = ' + rate + ' TZS' + (quote.spreadBps ? ' · includes TandPay spread' : '');
         document.getElementById('quoteUsd').textContent = usd(quote.usdMicro);
         const expiry = new Date(quote.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        document.getElementById('quoteFootnote').textContent = 'Quote expires at ' + expiry + '. Your demo USD balance updates only after Tembo collection and Stellar testnet settlement both confirm.';
+        document.getElementById('quoteFootnote').textContent = 'Quote expires at ' + expiry + '. Snippe will request payment on your TandPay mobile number. Your demo USD balance updates after Snippe confirms payment and TANDUSD settles on Stellar testnet.';
         document.getElementById('quotePanel').hidden = false;
         document.getElementById('confirmDeposit').disabled = !quote.canConfirm;
-        if (!quote.canConfirm) depositFeedback.textContent = 'Deposits are not enabled yet. Tembo and TANDUSD testnet configuration must both be complete.';
+        if (!quote.canConfirm) depositFeedback.textContent = 'Deposits require complete Snippe collection and TANDUSD testnet configuration.';
       } catch (error) { depositFeedback.textContent = error.message; }
       finally { button.disabled = false; button.textContent = 'Show deposit quote'; }
     });
@@ -1165,11 +1270,22 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid rgba(
         const response = await fetch('/api/deposits/confirm', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ quoteId: activeQuote.quoteId }) });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not start the payment request.');
-        depositFeedback.textContent = result.message + ' Reference: ' + result.reference + '.';
-        document.getElementById('quoteFootnote').textContent = 'Your deposit is awaiting payment. The USD display balance updates after Tembo and the TANDUSD testnet transfer both confirm.';
+        collectionStarted = true;
+        const sentQuote = activeQuote;
+        activeQuote = null;
+        document.getElementById('depositForm').hidden = true;
+        document.getElementById('quotePanel').hidden = true;
+        document.getElementById('depositTitle').textContent = 'Payment request sent';
+        document.getElementById('successAmount').textContent = tzs(sentQuote.amountTzs);
+        document.getElementById('successCredit').textContent = usd(sentQuote.usdMicro);
+        document.getElementById('successPhone').textContent = 'Ending ' + String(result.phoneHint || '').slice(-3);
+        document.getElementById('successReference').textContent = result.reference || 'Unavailable';
+        document.getElementById('depositSuccess').hidden = false;
+        document.getElementById('copyDepositReference').textContent = 'Copy';
+        depositDialog.scrollTop = 0;
         loadDashboard();
       } catch (error) { depositFeedback.textContent = error.message; button.disabled = false; }
-      finally { button.textContent = 'Confirm and request payment'; }
+      finally { if (!collectionStarted) button.textContent = 'Confirm and send prompt'; }
     });
     document.getElementById('sidebarToggle').addEventListener('click', () => {
       const shell = document.querySelector('.shell');

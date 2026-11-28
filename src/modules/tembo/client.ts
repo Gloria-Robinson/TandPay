@@ -53,13 +53,14 @@ export class TemboClient {
     if (!/^255[67]\d{8}$/.test(input.msisdn)) throw new RangeError("Tembo requires a Tanzania mobile number beginning with 255");
     if (!Number.isSafeInteger(input.amount) || input.amount <= 0) throw new RangeError("Tembo collection amount must be a positive whole number of TZS");
 
+    const requestId = randomUUID();
     const response = await this.fetcher(`${this.baseUrl}/v2/collection`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-account-id": this.config.accountId,
         "x-secret-key": this.config.secretKey,
-        "x-request-id": randomUUID(),
+        "x-request-id": requestId,
       },
       body: JSON.stringify({
         idempotencyKey: input.idempotencyKey,
@@ -73,8 +74,12 @@ export class TemboClient {
     });
     const payload = await response.json().catch(() => null) as unknown;
     if (!response.ok) {
-      // Avoid logging or returning Tembo's response body; it may echo personal or account data.
-      throw new Error(`Tembo collection request failed (HTTP ${response.status})`);
+      // Keep diagnostics useful without logging/returning the response body, which may contain PII.
+      const reason = payload && typeof payload === "object" && "reason" in payload &&
+        typeof payload.reason === "string" && /^[A-Z0-9_]{1,64}$/.test(payload.reason)
+        ? payload.reason
+        : undefined;
+      throw new Error(`Tembo collection request failed (HTTP ${response.status}${reason ? `; ${reason}` : ""}; request ${requestId})`);
     }
     const parsed = parseCollection(payload);
     if (!parsed) throw new Error("Tembo returned an invalid collection response");
